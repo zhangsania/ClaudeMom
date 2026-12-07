@@ -12,5 +12,17 @@
       "bytes": 253315670,
       "sha256": "b3b14d024ab6301cd508cf4313e04499b2e34010f81d678aa212117780f78137"
     }
+  },
+  "18.19841.1": {
+    "win32-x64": {
+      "path": "/releases/win32/x64/18.19841.1/Claude-8de9990d09702d40816f7eba4cbf8cdb52d52f5b.msix",
+      "bytes": 318658467,
+      "sha256": "48ad303e15ad2ac497a980b10752e457b4907fd79a607c4f2ee53da805941983"
+    },
+    "darwin-arm64": {
+      "path": "/releases/darwin/universal/18.19841.1/Claude-8de9990d09702d40816f7eba4cbf8cdb52d52f5b.zip",
+      "bytes": 413966225,
+      "sha256": "dd349468cd1705cc73f34e392cb3f912e7723cc1af72786c5b77e55c4b4bd96e"
+    }
   }
 }

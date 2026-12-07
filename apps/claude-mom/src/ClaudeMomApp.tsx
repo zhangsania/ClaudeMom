@@ -333,9 +333,9 @@ export function ClaudeMomApp() {
               </button>
             )}
           </div>
-          <div className="cm-desktop-downloads" role="group" aria-label="Claude Desktop 5.11492.5 下载">
-            <span className="cm-desktop-download-title">Claude Desktop 5.11492.5</span>
-            <button className="cm-link" onClick={() => void openDesktopDownload("win32-x64")} title="下载 Windows x64 官方独立包（.nupkg）" type="button">
+          <div className="cm-desktop-downloads" role="group" aria-label="Claude Desktop 18.19841.1 下载">
+            <span className="cm-desktop-download-title">Claude Desktop 18.19841.1</span>
+            <button className="cm-link" onClick={() => void openDesktopDownload("win32-x64")} title="下载 Windows x64 官方安装包（.msix）" type="button">
               <Download aria-hidden="true" />Windows x64
             </button>
             <button className="cm-link" onClick={() => void openDesktopDownload("darwin-arm64")} title="下载 Mac Apple Silicon 官方独立包（.zip）" type="button">

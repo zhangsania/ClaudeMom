@@ -1,5 +1,9 @@
 # 更新日志
 
+## 0.1.24 - 2026-12-04
+
+- 下载入口固定到内置 Claude Code 2.1.334 的官方 Claude Desktop 18.19841.1：Windows x64 使用 MSIX，Mac Apple Silicon 使用 Universal ZIP。
+
 ## 0.1.23 - 2026-11-26
 
 - 移除 YClaude 的页面扩展入口、扩展市场和扩展包导入。之前安装的扩展文件会保留，但不再加载。

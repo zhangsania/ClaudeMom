@@ -91,7 +91,7 @@ async fn install_target(local: &Path, release: Release) -> Result<()> {
         .build()?;
     download_package(
         &client,
-        desktop_packages::download_url("win32-x64")?,
+        desktop_packages::legacy_update_url()?,
         release.bytes,
         release.sha256,
         &package,
