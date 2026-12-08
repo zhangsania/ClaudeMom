@@ -355,6 +355,17 @@ export function ClaudeMomApp() {
             </span>
           </div>
           <div className="cm-toolbar-actions">
+            <input
+              accept=".json"
+              hidden
+              ref={keyFileInput}
+              type="file"
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                event.currentTarget.value = "";
+                if (file) void importKey(file);
+              }}
+            />
             <button aria-label="打开 Key 文件" className="cm-icon" disabled={busy !== null} onClick={() => keyFileInput.current?.click()} title="打开网页导出的 YClaude Key 文件" type="button">
               {busy === "import" ? <Loader2 className="cm-spin" /> : <Download />}
             </button>
