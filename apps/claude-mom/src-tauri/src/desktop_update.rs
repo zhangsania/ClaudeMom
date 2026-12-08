@@ -132,10 +132,49 @@ async fn install_target(local: PathBuf, source: PathBuf, installed: String, dest
             let recovery = staging.keep().join("previous");
             return result.with_context(|| format!("原安装目录暂存于 {}", recovery.display()));
         }
+        if result.is_ok() {
+            let _ = start_staging_cleanup(staging);
+        }
         result
     })
     .await??;
     Ok(())
+}
+
+fn start_staging_cleanup(staging: tempfile::TempDir) -> io::Result<std::thread::JoinHandle<()>> {
+    // Stop TempDir from deleting synchronously, even if the thread cannot start.
+    let path = staging.keep();
+    let cleanup_path = path.clone();
+    let worker = std::thread::Builder::new()
+        .name("desktop-update-cleanup".into())
+        .spawn(move || {
+            if let Err(error) = remove_staging_dir(&cleanup_path)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                log_cleanup_failure(&cleanup_path, &error);
+            }
+        });
+    if let Err(error) = &worker {
+        log_cleanup_failure(&path, error);
+    }
+    worker
+}
+
+fn remove_staging_dir(path: &Path) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let resolved = fs::canonicalize(path)?;
+    if resolved != fs::canonicalize(parent)?.join(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Update staging directory was redirected"));
+    }
+    fs::remove_dir_all(resolved)
+}
+
+fn log_cleanup_failure(path: &Path, error: &io::Error) {
+    crate::log::append(
+        "desktop_update.cleanup_failed",
+        serde_json::json!({"path": path, "error": error.to_string()}),
+    );
 }
 
 async fn download_package(
@@ -287,6 +326,27 @@ mod tests {
         assert!(swap_installation(&missing, &target, &previous).is_err());
         assert_eq!(fs::read(target.join("Claude.exe")).unwrap(), b"previous exe");
         assert!(!previous.exists());
+    }
+
+    #[test]
+    fn cleans_the_update_staging_on_a_separate_thread() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("Claude");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("Claude.exe"), b"previous exe").unwrap();
+        let staging = tempfile::Builder::new().prefix("desktop-update-").tempdir_in(temp.path()).unwrap();
+        let staging_path = staging.path().to_path_buf();
+        let unpacked = staging_path.join("app");
+        fs::create_dir(&unpacked).unwrap();
+        fs::write(unpacked.join("Claude.exe"), EXE).unwrap();
+        fs::write(staging_path.join("desktop.msix"), b"fixture package").unwrap();
+        swap_installation(&unpacked, &dest, &staging_path.join("previous")).unwrap();
+
+        let worker = start_staging_cleanup(staging).unwrap();
+        assert_ne!(worker.thread().id(), std::thread::current().id());
+        assert_eq!(fs::read(dest.join("Claude.exe")).unwrap(), EXE);
+        worker.join().unwrap();
+        assert!(!staging_path.exists());
     }
 
     #[tokio::test]
