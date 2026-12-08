@@ -1,5 +1,9 @@
 # 更新日志
 
+## 0.1.25 - 2026-12-07
+
+- Windows x64：从 YClaude 启动 Claude 时，自动将当前用户目录中的旧版 Claude Desktop 独立安装原地升级到 18.19841.1（内置 Claude Code 2.1.334）。先校验官方安装包，替换失败则恢复原目录；不改用户数据，不降级。
+
 ## 0.1.24 - 2026-12-04
 
 - 下载入口固定到内置 Claude Code 2.1.334 的官方 Claude Desktop 18.19841.1：Windows x64 使用 MSIX，Mac Apple Silicon 使用 Universal ZIP。
