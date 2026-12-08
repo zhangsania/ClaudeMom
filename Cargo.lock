@@ -675,6 +675,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zip 9.5.1",
+ "zstd",
 ]
 
 [[package]]

@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::desktop_packages::{self, DESKTOP_VERSION};
+#[path = "desktop_code.rs"]
+mod desktop_code;
+
 const MAX_UNPACKED_BYTES: u64 = 1024 * 1024 * 1024;
 const REPARSE_POINT: u32 = 0x400;
 
@@ -65,18 +68,36 @@ pub(crate) async fn prepare_launch() -> Result<()> {
     else {
         return Ok(());
     };
-    if !needs_update(&installed, release.pin.version) {
-        return Ok(());
-    }
-
     let local = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .context("无法定位 Windows 当前用户的安装目录")?;
     let Some(dest) = standalone_install_dir(&local, &source)? else { return Ok(()) };
-    install_target(local, source, installed, dest, release).await.with_context(|| {
-        format!("无法安装固定版 Claude Desktop {}", release.pin.version)
-    })
+    if needs_update(&installed, release.pin.version) {
+        install_target(local.clone(), source.clone(), installed, dest, release)
+            .await
+            .with_context(|| format!("无法安装固定版 Claude Desktop {}", release.pin.version))?;
+    } else if !same_release(&installed, release.pin.version) {
+        return Ok(());
+    }
+
+    let verify_desktop = move || -> Result<()> {
+        let current = claude_local::windows_desktop_installation_for_update()?;
+        ensure!(current.as_ref().is_some_and(|(path, version)| {
+            path == &source && same_release(version, release.pin.version)
+        }), "Claude Desktop 安装路径或版本已变化，请重试");
+        ensure!(standalone_install_dir(&local, &source)?.is_some() && release.pin.matches(&source),
+            "当前 Claude Desktop 文件与固定安装包不一致");
+        Ok(())
+    };
+    desktop_code::prepare(verify_desktop)
+        .await
+        .context("无法安装固定版 Claude Code 2.1.334")
+}
+
+fn same_release(installed: &str, target: &str) -> bool {
+    version_parts(installed).zip(version_parts(target))
+        .is_some_and(|(installed, target)| installed == target)
 }
 
 fn standalone_install_dir(local: &Path, source: &Path) -> Result<Option<PathBuf>> {
@@ -100,11 +121,7 @@ fn standalone_install_dir(local: &Path, source: &Path) -> Result<Option<PathBuf>
 
 async fn install_target(local: PathBuf, source: PathBuf, installed: String, dest: PathBuf, release: Release) -> Result<()> {
     let mut package = tokio::fs::File::from_std(tempfile::tempfile()?);
-    let client = Client::builder()
-        .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(900))
-        .build()?;
+    let client = download_client()?;
     download_package(
         &client,
         desktop_packages::download_url("win32-x64")?,
@@ -124,6 +141,14 @@ async fn install_target(local: PathBuf, source: PathBuf, installed: String, dest
     })
     .await??;
     Ok(())
+}
+
+fn download_client() -> Result<Client> {
+    Ok(Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(900))
+        .build()?)
 }
 
 async fn download_package(
@@ -285,6 +310,9 @@ mod tests {
         assert!(!needs_update("18.19841.1.1", DESKTOP_VERSION));
         assert!(!needs_update("18.19841", DESKTOP_VERSION));
         assert!(!needs_update("", DESKTOP_VERSION));
+        assert!(same_release("18.19841.1.0", DESKTOP_VERSION));
+        assert!(!same_release("18.19841.1.1", DESKTOP_VERSION));
+        assert!(!same_release("18.19841.2", DESKTOP_VERSION));
     }
 
     #[test]

@@ -41,6 +41,7 @@ sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "sync"] }
 zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zstd = { version = "0.13.4", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true
