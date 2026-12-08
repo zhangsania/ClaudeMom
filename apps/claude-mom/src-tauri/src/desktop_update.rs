@@ -1,16 +1,18 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use claude_local::desktop::{WindowsDesktopPin, windows_pinned_install_dir};
+use claude_local::desktop::WindowsDesktopPin;
 use reqwest::{Client, StatusCode, Url, redirect::Policy};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
-use crate::desktop_packages::{self, TARGET_VERSION};
+use crate::desktop_packages::{self, DESKTOP_VERSION};
 const MAX_UNPACKED_BYTES: u64 = 1024 * 1024 * 1024;
+const REPARSE_POINT: u32 = 0x400;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Release {
@@ -23,10 +25,10 @@ pub(crate) fn pinned_release() -> Option<Release> {
     if !cfg!(target_arch = "x86_64") {
         return None;
     }
-    let release = desktop_packages::package("win32-x64")?;
+    let release = desktop_packages::package_for(DESKTOP_VERSION, "win32-x64")?;
     Some(Release {
         pin: WindowsDesktopPin {
-            version: TARGET_VERSION,
+            version: DESKTOP_VERSION,
             exe_sha256: release.get("installedExeSha256")?.as_str()?,
             asar_sha256: release.get("appAsarSha256")?.as_str()?,
         },
@@ -52,9 +54,11 @@ fn needs_update(installed: &str, target: &str) -> bool {
 }
 
 pub(crate) async fn prepare_launch() -> Result<()> {
+    static UPDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let Some(release) = pinned_release() else { return Ok(()) };
-    let Some(installed) = tauri::async_runtime::spawn_blocking(
-        claude_local::windows_desktop_version_for_update,
+    let _update = UPDATE_LOCK.lock().await;
+    let Some((source, installed)) = tauri::async_runtime::spawn_blocking(
+        claude_local::windows_desktop_installation_for_update,
     )
     .await??
     else {
@@ -68,22 +72,36 @@ pub(crate) async fn prepare_launch() -> Result<()> {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .context("无法定位 Windows 当前用户的安装目录")?;
-    install_target(&local, release).await.with_context(|| {
+    let Some(dest) = standalone_install_dir(&local, &source)? else { return Ok(()) };
+    install_target(local, source, installed, dest, release).await.with_context(|| {
         format!("无法安装固定版 Claude Desktop {}", release.pin.version)
     })
 }
 
-async fn install_target(local: &Path, release: Release) -> Result<()> {
-    let dest = windows_pinned_install_dir(local, release.pin.version);
-    let parent = dest.parent().context("无法定位 YClaude 安装目录")?;
-    fs::create_dir_all(parent)?;
-    if dest.exists() {
-        ensure!(release.pin.matches(&dest.join("Claude.exe")), "目标目录已有文件，但未通过校验");
-        return Ok(());
+fn standalone_install_dir(local: &Path, source: &Path) -> Result<Option<PathBuf>> {
+    let programs = local.join("Programs");
+    let dest = programs.join("Claude");
+    if source != dest.join("Claude.exe") {
+        return Ok(None);
     }
+    for path in [&programs, &dest] {
+        let metadata = fs::symlink_metadata(path)?;
+        ensure!(metadata.is_dir() && metadata.file_attributes() & REPARSE_POINT == 0,
+            "Claude 安装路径不是普通目录");
+    }
+    let metadata = fs::symlink_metadata(source)?;
+    ensure!(metadata.is_file() && metadata.file_attributes() & REPARSE_POINT == 0,
+        "Claude.exe 不是普通文件");
+    ensure!(fs::canonicalize(&dest)? == fs::canonicalize(local)?.join("Programs").join("Claude"),
+        "Claude 安装目录不在当前用户的独立安装路径内");
+    Ok(Some(dest))
+}
+
+async fn install_target(local: PathBuf, source: PathBuf, installed: String, dest: PathBuf, release: Release) -> Result<()> {
+    let parent = dest.parent().context("无法定位 Claude 安装目录")?;
 
     let staging = tempfile::Builder::new().prefix("desktop-update-").tempdir_in(parent)?;
-    let package = staging.path().join("desktop.nupkg");
+    let package = staging.path().join("desktop.msix");
     let client = Client::builder()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(20))
@@ -91,7 +109,7 @@ async fn install_target(local: &Path, release: Release) -> Result<()> {
         .build()?;
     download_package(
         &client,
-        desktop_packages::legacy_update_url()?,
+        desktop_packages::download_url("win32-x64")?,
         release.bytes,
         release.sha256,
         &package,
@@ -101,7 +119,20 @@ async fn install_target(local: &Path, release: Release) -> Result<()> {
         let unpacked = staging.path().join("app");
         fs::create_dir(&unpacked)?;
         extract_installation(File::open(package)?, &unpacked)?;
-        publish_installation(&unpacked, &dest, release.pin)
+        ensure!(release.pin.matches(&unpacked.join("Claude.exe")), "解包后的 Desktop 文件未通过校验");
+        let current = claude_local::windows_desktop_installation_for_update()?;
+        ensure!(current.as_ref().is_some_and(|(path, version)| path == &source && version == &installed),
+            "Claude 安装或版本已变化，请重试");
+        ensure!(standalone_install_dir(&local, &source)?.as_ref() == Some(&dest), "Claude 安装路径已变化");
+
+        let previous = staging.path().join("previous");
+        let result = swap_installation(&unpacked, &dest, &previous);
+        if result.is_err() && previous.exists() {
+            // Keep the old installation only when Windows prevented rollback.
+            let recovery = staging.keep().join("previous");
+            return result.with_context(|| format!("原安装目录暂存于 {}", recovery.display()));
+        }
+        result
     })
     .await??;
     Ok(())
@@ -114,6 +145,8 @@ async fn download_package(
     sha256: &str,
     path: &Path,
 ) -> Result<()> {
+    #[cfg(test)]
+    ensure!(url.host_str() == Some("127.0.0.1"), "网络测试只能访问本地夹具");
     let mut response = client.get(url).send().await.context("下载官方安装包失败")?;
     ensure!(response.status() == StatusCode::OK, "下载官方安装包返回 HTTP {}", response.status());
     ensure!(
@@ -142,12 +175,12 @@ fn extract_installation(reader: impl io::Read + io::Seek, destination: &Path) ->
     let mut total = 0_u64;
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index)?;
-        if !entry.name()?.starts_with("lib/net45/") || entry.is_dir() {
+        if !entry.name()?.starts_with("app/") || entry.is_dir() {
             continue;
         }
         ensure!(!entry.is_symlink(), "官方安装包包含不支持的链接");
         let enclosed = entry.enclosed_name().context("官方安装包含有无效路径")?;
-        let relative = enclosed.strip_prefix("lib/net45")?;
+        let relative = enclosed.strip_prefix("app")?;
         ensure!(
             !relative.as_os_str().is_empty()
                 && relative.components().all(|part| matches!(part, Component::Normal(_))),
@@ -165,13 +198,13 @@ fn extract_installation(reader: impl io::Read + io::Seek, destination: &Path) ->
     Ok(())
 }
 
-fn publish_installation(unpacked: &Path, dest: &Path, pin: WindowsDesktopPin<'_>) -> Result<()> {
-    ensure!(pin.matches(&unpacked.join("Claude.exe")), "解压后的 Desktop 文件未通过校验");
-    match fs::rename(unpacked, dest) {
-        Ok(()) => Ok(()),
-        Err(_) if pin.matches(&dest.join("Claude.exe")) => Ok(()),
-        Err(error) => Err(error).context("无法安装 Desktop 到固定版本目录"),
+fn swap_installation(unpacked: &Path, dest: &Path, previous: &Path) -> Result<()> {
+    fs::rename(dest, previous).context("无法暂存现有 Desktop，请确认已完全退出 Claude")?;
+    if let Err(error) = fs::rename(unpacked, dest) {
+        fs::rename(previous, dest).context("Desktop 替换失败，且无法恢复原安装目录")?;
+        return Err(error).context("Desktop 替换失败，已恢复原安装目录");
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -190,9 +223,9 @@ mod tests {
     fn fixture_package() -> Vec<u8> {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for (path, bytes) in [
-            ("lib/net45/Claude.exe", EXE),
-            ("lib/net45/resources/app.asar", ASAR),
-            ("README.txt", b"not installed".as_slice()),
+            ("app/claude.exe", EXE),
+            ("app/resources/app.asar", ASAR),
+            ("AppxManifest.xml", b"not installed".as_slice()),
         ] {
             writer.start_file(path, zip::write::SimpleFileOptions::default()).unwrap();
             writer.write_all(bytes).unwrap();
@@ -202,46 +235,66 @@ mod tests {
 
     #[test]
     fn only_versions_below_the_target_are_eligible() {
-        assert!(needs_update("5.999.99", TARGET_VERSION));
-        assert!(needs_update("5.11492.4.31", TARGET_VERSION));
-        assert!(!needs_update(TARGET_VERSION, TARGET_VERSION));
-        assert!(!needs_update("5.11492.5.0", TARGET_VERSION));
-        assert!(!needs_update("6.28899.6", TARGET_VERSION));
-        assert!(!needs_update("5.11492.5.1", TARGET_VERSION));
-        assert!(!needs_update("5.11492", TARGET_VERSION));
-        assert!(!needs_update("", TARGET_VERSION));
+        assert!(needs_update("5.11492.5", DESKTOP_VERSION));
+        assert!(needs_update("6.28899.6", DESKTOP_VERSION));
+        assert!(needs_update("18.19841.0.99", DESKTOP_VERSION));
+        assert!(!needs_update(DESKTOP_VERSION, DESKTOP_VERSION));
+        assert!(!needs_update("18.19841.1.0", DESKTOP_VERSION));
+        assert!(!needs_update("18.19841.1.1", DESKTOP_VERSION));
+        assert!(!needs_update("18.19841", DESKTOP_VERSION));
+        assert!(!needs_update("", DESKTOP_VERSION));
     }
 
     #[test]
-    fn publishes_only_verified_install_files_and_leaves_existing_copy_intact() {
+    fn stages_msix_application_files_and_replaces_the_existing_installation() {
         let temp = tempfile::tempdir().unwrap();
         let stage = temp.path().join("staging");
-        let target = temp.path().join("target");
+        let target = temp.path().join("Programs").join("Claude");
+        let previous = temp.path().join("previous");
+        let source = target.join("Claude.exe");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(&source, b"previous exe").unwrap();
+        let profile = temp.path().join("profile.json");
+        fs::write(&profile, b"fixture profile").unwrap();
+        assert_eq!(standalone_install_dir(temp.path(), &source).unwrap(), Some(target.clone()));
+        assert_eq!(standalone_install_dir(temp.path(), &stage.join("Claude.exe")).unwrap(), None);
         fs::create_dir(&stage).unwrap();
         extract_installation(Cursor::new(fixture_package()), &stage).unwrap();
-        assert!(!stage.join("README.txt").exists());
+        assert!(!stage.join("AppxManifest.xml").exists());
         let exe_hash = sha256(EXE);
         let asar_hash = sha256(ASAR);
         let pin = WindowsDesktopPin {
-            version: TARGET_VERSION,
+            version: DESKTOP_VERSION,
             exe_sha256: &exe_hash,
             asar_sha256: &asar_hash,
         };
-        assert!(publish_installation(&stage, &target, WindowsDesktopPin {
-            asar_sha256: "mismatch",
-            ..pin
-        }).is_err());
-        assert!(!target.exists());
-        publish_installation(&stage, &target, pin).unwrap();
-        assert!(pin.matches(&target.join("Claude.exe")));
+        assert!(pin.matches(&stage.join("Claude.exe")));
+        swap_installation(&stage, &target, &previous).unwrap();
+        assert!(pin.matches(&source));
         assert!(!stage.exists());
+        assert_eq!(fs::read(previous.join("Claude.exe")).unwrap(), b"previous exe");
+        assert_eq!(fs::read(profile).unwrap(), b"fixture profile");
+    }
+
+    #[test]
+    fn restores_the_existing_installation_when_the_swap_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("Claude");
+        let previous = temp.path().join("previous");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("Claude.exe"), b"previous exe").unwrap();
+        let missing = temp.path().join("missing");
+        assert!(swap_installation(&missing, &target, &previous).is_err());
+        assert_eq!(fs::read(target.join("Claude.exe")).unwrap(), b"previous exe");
+        assert!(!previous.exists());
     }
 
     #[tokio::test]
     async fn package_download_rejects_altered_bytes_and_redirects() {
         let url = desktop_packages::download_url("win32-x64").unwrap();
         assert_eq!(url.host_str(), Some("downloads.claude.ai"));
-        assert!(url.path().ends_with("/AnthropicClaude-5.11492.5-full.nupkg"));
+        assert!(url.path().starts_with("/releases/win32/x64/18.19841.1/"));
+        assert!(url.path().ends_with(".msix"));
 
         let temp = tempfile::tempdir().unwrap();
         let package = fixture_package();
@@ -297,8 +350,6 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let archive = File::open(std::env::var_os("CLAUDEMOM_OFFLINE_PACKAGE").unwrap()).unwrap();
         extract_installation(archive, &root).unwrap();
-        let destination = temp.path().join("pinned");
-        publish_installation(&root, &destination, release.pin).unwrap();
-        assert!(release.pin.matches(&destination.join("Claude.exe")));
+        assert!(release.pin.matches(&root.join("Claude.exe")));
     }
 }

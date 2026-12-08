@@ -1203,13 +1203,14 @@ fn version(source: &Path) -> String {
 }
 
 #[cfg(target_os = "windows")]
-pub fn windows_desktop_version_for_update() -> Result<Option<String>> {
+pub fn windows_desktop_installation_for_update() -> Result<Option<(PathBuf, String)>> {
     let source = windows_source_app(true);
     if !source_supported(&source) {
         return Ok(None);
     }
     ensure!(claude_processes()?.is_empty(), "请先完全退出 Claude 再启动");
-    Ok(Some(version(&source)))
+    let installed_version = version(&source);
+    Ok(Some((source, installed_version)))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
