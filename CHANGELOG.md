@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.1.30 - 2026-12-25（本地候选）
+
+- 固定 Claude Desktop 19.39161.7，对应 Code 2.1.354 和 Agent SDK 0.3.354。下载区同步显示 Desktop 和 Code 版本，提供 Windows x64 和 Mac Universal 下载。
+- Windows 启动前校验 Desktop、应用资源和 Code。保留较新的独立安装及商店安装，另行准备固定副本。下载时显示进度和重试状态，失败时可复制错误或打开日志目录。
+- 合入 ClaudeMom 的 Windows 安装识别和 Node 转发程序兼容修复。增加本地作品管理、静态预览及 HTML、ZIP 和单文件下载。受限模式继续阻止第三方网络访问。
+
 ## 0.1.29 - 2026-12-07
 
 - Windows x64：YClaude 启动固定版 Claude Desktop 前自动校验 Code 引擎。如有旧缓存，先下载并验证官方 Code 2.1.334，再直接删除旧缓存并安装，不保留备份。下载或校验失败时保留旧缓存。

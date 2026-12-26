@@ -178,7 +178,7 @@ before(async () => {
     "audio/tone.mp3": Buffer.from([0x49, 0x44, 0x33]),
   });
   fs.mkdirSync(path.join(root, "runtime", "scripts"), { recursive: true });
-  for (const file of ["proxy.mjs", "native-title.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "official-assets.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "scripts/patch-dictation-start.mjs"]) {
+  for (const file of ["proxy.mjs", "native-title.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "official-assets.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "attachments.mjs", "artifacts.mjs", "scripts/patch-dictation-start.mjs"]) {
     fs.copyFileSync(path.join(here, file), path.join(root, "runtime", file));
   }
   fs.copyFileSync(
@@ -582,7 +582,15 @@ test("upstream fetches share a bounded, reused connection pool through the upstr
     const opened = connects.length;
     for (let i = 0; i < 40; i++) assert.equal((await fetchAsset(`later-${i}`)).status, 200);
     assert.equal(connects.length, opened, "之后的请求复用已有连接，不再新开隧道");
-    const downloadPath = "/claude-code-releases/2.1.325/win32-x64/claude.exe";
+    if (process.platform === "win32") {
+      const before = fetched.length;
+      for (const path of ["/claude-code-releases/latest", "/claude-code-releases/2.1.353/win32-x64/claude.exe.zst", "/claude-code-releases/2.1.354/win32-x64/claude.exe.zst"]) {
+        const response = await request(instance, path, { host: "downloads.claude.ai" });
+        assert.equal(response.status, 403);
+      }
+      assert.equal(fetched.length, before);
+    }
+    const downloadPath = "/claude-ssh-releases/fixture/win32-x64/launcher.exe";
     const downloaded = await request(instance, downloadPath, {
       host: "downloads.claude.ai",
       extraHeaders: { authorization: "Bearer synthetic", cookie: "session=fictional" },

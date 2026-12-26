@@ -20,7 +20,7 @@ use crate::settings::ClaudeLocalSettings;
 
 const HEALTH_PATH: &str = "/__codex_claude_local/health";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-const START_TIMEOUT: Duration = Duration::from_secs(12);
+const START_TIMEOUT: Duration = Duration::from_secs(if cfg!(windows) { 30 } else { 12 });
 static OPERATION: Mutex<()> = Mutex::new(());
 
 // 录制版模板（每个前端版本一组，脱敏后的接口数据 + 同一次录制的页面外壳）：由 build.rs 从
@@ -75,6 +75,10 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../runtime/runtime.mjs"),
     ),
     (
+        "artifacts.mjs",
+        include_bytes!("../runtime/artifacts.mjs"),
+    ),
+    (
         "official-assets.mjs",
         include_bytes!("../runtime/official-assets.mjs"),
     ),
@@ -93,6 +97,10 @@ const ASSETS: &[(&str, &[u8])] = &[
     (
         "connectors.mjs",
         include_bytes!("../runtime/connectors.mjs"),
+    ),
+    (
+        "attachments.mjs",
+        include_bytes!("../runtime/attachments.mjs"),
     ),
     (
         "projects.mjs",
@@ -976,18 +984,47 @@ fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+/// 由探测输出决定最终的 Node 路径：Windows 上 nvm-windows / scoop 等 PATH 里的 `node.exe`
+/// 是转发器，会再起一个真实 node 子进程导致 `child.id()` 与 `ready.json` 的 `pid` 不一致。
+/// 探测输出的 `process.execPath` 是合法 UTF-8、绝对路径且文件存在时改用它，否则退回原候选。
+#[cfg(any(windows, test))]
+fn resolve_probed_node(candidate: PathBuf, stdout: &[u8]) -> PathBuf {
+    let Ok(text) = std::str::from_utf8(stdout) else {
+        return candidate;
+    };
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return candidate;
+    }
+    let resolved = PathBuf::from(trimmed);
+    if resolved.is_absolute() && resolved.is_file() {
+        resolved
+    } else {
+        candidate
+    }
+}
+
 /// 第一个能跑本地服务的 Node（要有全局 `fetch` 和 `WebSocket`，即 Node 22+）。
 /// 逐个检查：系统里装的 Node 太旧时，退回下一个候选，而不是直接报「找不到 Node」。
+/// Windows 上把转发器解析为 `process.execPath`，macOS / Linux 保持原候选不变。
 fn node_runtime() -> Option<PathBuf> {
-    crate::node::node_candidates().into_iter().find(|node| {
-        probe(
-            hidden_command(node).args([
+    crate::node::node_candidates().into_iter().find_map(|node| {
+        let (success, stdout) = probe(
+            hidden_command(&node).args([
                 "-e",
-                "process.exit(typeof fetch==='function'&&typeof WebSocket==='function'?0:1)",
+                "if(typeof fetch==='function'&&typeof WebSocket==='function'){process.stdout.write(process.execPath)}else{process.exitCode=1}",
             ]),
             PROBE_TIMEOUT,
         )
-        .is_ok_and(|(success, _)| success)
+        .ok()?;
+        if !success {
+            return None;
+        }
+        #[cfg(windows)]
+        let node = resolve_probed_node(node, &stdout);
+        #[cfg(not(windows))]
+        let _ = stdout;
+        Some(node)
     })
 }
 
@@ -1956,12 +1993,22 @@ fn start_backend(
     let instance = uuid::Uuid::new_v4().to_string();
     let ready_file = root.join("ready.json");
     let log = private_file(&root.join("proxy.log"))?;
+    let _ = writeln!(&log, "claude-local: starting proxy (timeout {}s)", START_TIMEOUT.as_secs());
+    let mut command = hidden_command(node);
+    command.env_remove("CLAUDE_LOCAL_CODE_PIN");
+    #[cfg(windows)]
+    let code_pin = host().desktop_code_pin();
+    #[cfg(not(windows))]
+    let code_pin: Option<(&str, &str)> = None;
+    if let Some((version, checksum)) = code_pin {
+        command.env("CLAUDE_LOCAL_CODE_PIN", json!({ "version": version, "checksum": checksum }).to_string());
+    }
     let desktop_code_roots: Vec<_> = profile_sets()
         .into_iter()
+        .take(if code_pin.is_some() { 1 } else { usize::MAX })
         .filter(|_| !config.three_p_mode)
         .map(|profile| profile.data.join("claude-code"))
         .collect();
-    let mut command = hidden_command(node);
     command
         .arg(root.join("proxy.mjs"))
         // 恢复挂接时优先在原端口重启：Claude 只认启动时的 --proxy-server 端口。
@@ -2332,6 +2379,8 @@ fn launch_original(
         }
         host().configure_desktop_launch(&mut command);
     }
+    #[cfg(windows)]
+    host().verify_desktop_launch(source)?;
     spawn_detached(&mut command, source, "无法启动原版 Claude Desktop")?;
     Ok(())
 }
@@ -3983,5 +4032,70 @@ RGvMS5OzZFvnFlekIHE6c+6QK9QtWD7P+PkIpRa1D01cb9SwsRHqGfs7o2UbaZxs\n\
             )
         );
         assert_ne!(hash, without_assets, "资产指纹要参与代理复用判断");
+    }
+
+    #[test]
+    fn resolve_probed_node_uses_real_exec_path_and_falls_back_on_invalid_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let candidate = temp.path().join("shim-node");
+        let real_node = temp.path().join("real-node");
+        fs::write(&real_node, b"node").unwrap();
+
+        // 正常替换（无换行、LF、CRLF）。
+        let real_str = real_node.to_str().unwrap();
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), real_str.as_bytes()),
+            real_node
+        );
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), format!("{real_str}\n").as_bytes()),
+            real_node
+        );
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), format!("{real_str}\r\n").as_bytes()),
+            real_node
+        );
+
+        // 含空格和中文的路径按 UTF-8 正常解析并替换。
+        let unicode_dir = temp.path().join("Program Files").join("测试 目录");
+        fs::create_dir_all(&unicode_dir).unwrap();
+        let unicode_node = unicode_dir.join("node.exe");
+        fs::write(&unicode_node, b"node").unwrap();
+        assert_eq!(
+            resolve_probed_node(
+                candidate.clone(),
+                format!("{}\r\n", unicode_node.to_str().unwrap()).as_bytes(),
+            ),
+            unicode_node
+        );
+
+        // 空输出或仅有换行：退回原候选。
+        assert_eq!(resolve_probed_node(candidate.clone(), b""), candidate);
+        assert_eq!(resolve_probed_node(candidate.clone(), b"\r\n"), candidate);
+
+        // 相对路径（即使相对当前目录真实存在）：退回原候选。
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), b"bin/node.exe\n"),
+            candidate
+        );
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), b"Cargo.toml\n"),
+            candidate
+        );
+
+        // 绝对路径但文件不存在、指向目录、或非 UTF-8：退回原候选。
+        let missing = temp.path().join("missing-node");
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), missing.to_str().unwrap().as_bytes()),
+            candidate
+        );
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), unicode_dir.to_str().unwrap().as_bytes()),
+            candidate
+        );
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), &[0xff, 0xfe]),
+            candidate
+        );
     }
 }

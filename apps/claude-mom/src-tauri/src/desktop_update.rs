@@ -3,17 +3,16 @@ use std::fs;
 use std::io::{self, Read};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use claude_local::desktop::WindowsDesktopPin;
-use reqwest::{Client, StatusCode, Url, redirect::Policy};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
 
+use crate::download::Report;
 use crate::desktop_packages::{self, DESKTOP_VERSION};
 #[path = "desktop_code.rs"]
 mod desktop_code;
+pub(crate) use desktop_code::code_pin;
 
 const MAX_UNPACKED_BYTES: u64 = 1024 * 1024 * 1024;
 const REPARSE_POINT: u32 = 0x400;
@@ -57,47 +56,99 @@ fn needs_update(installed: &str, target: &str) -> bool {
     matches!((version_parts(installed), version_parts(target)), (Some(old), Some(new)) if old < new)
 }
 
-pub(crate) async fn prepare_launch() -> Result<()> {
-    static UPDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let Some(release) = pinned_release() else { return Ok(()) };
-    let _update = UPDATE_LOCK.lock().await;
-    let Some((source, installed)) = tauri::async_runtime::spawn_blocking(
-        claude_local::windows_desktop_installation_for_update,
-    )
-    .await??
-    else {
-        return Ok(());
-    };
-    let local = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .context("无法定位 Windows 当前用户的安装目录")?;
-    let Some(dest) = standalone_install_dir(&local, &source)? else { return Ok(()) };
-    if needs_update(&installed, release.pin.version) {
-        install_target(local.clone(), source.clone(), installed, dest, release)
-            .await
-            .with_context(|| format!("无法安装固定版 Claude Desktop {}", release.pin.version))?;
-    } else if !same_release(&installed, release.pin.version) {
-        return Ok(());
-    }
-
-    let verify_desktop = move || -> Result<()> {
-        let current = claude_local::windows_desktop_installation_for_update()?;
-        ensure!(current.as_ref().is_some_and(|(path, version)| {
-            path == &source && same_release(version, release.pin.version)
-        }), "Claude Desktop 安装路径或版本已变化，请重试");
-        ensure!(standalone_install_dir(&local, &source)?.is_some() && release.pin.matches(&source),
-            "当前 Claude Desktop 文件与固定安装包不一致");
-        Ok(())
-    };
-    desktop_code::prepare(verify_desktop)
-        .await
-        .context("无法安装固定版 Claude Code 2.1.334")
-}
-
 fn same_release(installed: &str, target: &str) -> bool {
     version_parts(installed).zip(version_parts(target))
         .is_some_and(|(installed, target)| installed == target)
+}
+
+pub(crate) async fn prepare_launch(report: Report<'_>) -> Result<()> {
+    static UPDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _update = UPDATE_LOCK.try_lock().context("正在准备 Claude Desktop，请稍候")?;
+    let release = pinned_release().context("缺少适用于本机的 Desktop 和 Code 固定版本")?;
+    let package = desktop_packages::desktop_package("win32-x64")?;
+    package.stage(report, "check");
+    let local = local_root()?;
+    let (source, installed) = tauri::async_runtime::spawn_blocking(
+        claude_local::windows_desktop_installation_for_update,
+    ).await??.context("未找到 Claude Desktop，请先安装固定版本")?;
+    let dest = installation_target(&local, &source, &installed, release.pin)?;
+    let needs_repair = {
+        let exe = dest.join("Claude.exe");
+        !same_release(&installed, release.pin.version) || source != exe ||
+            !tauri::async_runtime::spawn_blocking(move || release.pin.matches(&exe)).await?
+    };
+    let archive = if needs_repair {
+        Some(package.download(tempfile::tempfile()?, report).await?)
+    } else {
+        None
+    };
+    // Validate both packages before replacing any files in the active installation.
+    let code = desktop_code::prepare(report).await?;
+    if let Some(archive) = archive {
+        package.stage(report, "install");
+        let target = dest.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let current = claude_local::windows_desktop_installation_for_update()?;
+            ensure!(current.as_ref().is_some_and(|(path, version)| path == &source && version == &installed),
+                "Claude 安装或版本已变化，请重试");
+            ensure!(installation_target(&local, &source, &installed, release.pin)? == target,
+                "Claude 安装路径已变化");
+            overwrite_installation(archive, &target, release.pin)
+        }).await??;
+    }
+    package.stage(report, "check");
+    let verify_desktop = move || -> Result<()> {
+        let current = claude_local::windows_desktop_installation_for_update()?;
+        ensure!(current.as_ref().is_some_and(|(path, version)| {
+            path == &dest.join("Claude.exe") && same_release(version, release.pin.version)
+                && release.pin.matches(path)
+        }), "Desktop 路径、版本或文件与锁定版本 {} 不符，已停止启动", release.pin.version);
+        Ok(())
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        verify_desktop()?;
+        if let Some(prepared) = code {
+            prepared.install()?;
+        }
+        Ok::<(), anyhow::Error>(())
+    }).await??;
+    package.stage(report, "launch");
+    Ok(())
+}
+
+fn local_root() -> Result<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        .filter(|path| path.is_absolute()).context("无法定位 Windows 当前用户的安装目录")
+}
+
+fn installation_target(local: &Path, source: &Path, installed: &str, pin: WindowsDesktopPin<'_>) -> Result<PathBuf> {
+    if (needs_update(installed, pin.version) || same_release(installed, pin.version))
+        && let Some(dest) = standalone_install_dir(local, source)?
+    {
+        return Ok(dest);
+    }
+    // Keep Store and newer standalone installations intact. The resolver prefers this copy.
+    let managed = claude_local::desktop::windows_pinned_install_dir(local, pin.version);
+    let mut dir = local.to_path_buf();
+    for part in managed.strip_prefix(local)?.components() {
+        dir.push(part);
+        if !dir.try_exists()? {
+            fs::create_dir(&dir)?;
+        }
+        let meta = fs::symlink_metadata(&dir)?;
+        ensure!(meta.is_dir() && meta.file_attributes() & REPARSE_POINT == 0, "固定版安装路径不是普通目录");
+    }
+    Ok(managed)
+}
+
+pub(crate) fn verify_launch(source: &Path) -> Result<()> {
+    let pin = pinned_release().context("缺少 Windows 固定版本")?.pin;
+    let local = local_root()?;
+    let managed = claude_local::desktop::windows_pinned_install_dir(&local, pin.version);
+    ensure!(source == managed.join("Claude.exe") || standalone_install_dir(&local, source)?.is_some(),
+        "实际启动路径与固定版不符");
+    ensure!(pin.matches(source), "Desktop 文件与固定版本 {} 不符，请重新启动以修复", pin.version);
+    desktop_code::verify_installed()
 }
 
 fn standalone_install_dir(local: &Path, source: &Path) -> Result<Option<PathBuf>> {
@@ -119,68 +170,6 @@ fn standalone_install_dir(local: &Path, source: &Path) -> Result<Option<PathBuf>
     Ok(Some(dest))
 }
 
-async fn install_target(local: PathBuf, source: PathBuf, installed: String, dest: PathBuf, release: Release) -> Result<()> {
-    let mut package = tokio::fs::File::from_std(tempfile::tempfile()?);
-    let client = download_client()?;
-    download_package(
-        &client,
-        desktop_packages::download_url("win32-x64")?,
-        release.bytes,
-        release.sha256,
-        &mut package,
-    )
-    .await?;
-    let package = package.into_std().await;
-    tauri::async_runtime::spawn_blocking(move || {
-        let current = claude_local::windows_desktop_installation_for_update()?;
-        ensure!(current.as_ref().is_some_and(|(path, version)| path == &source && version == &installed),
-            "Claude 安装或版本已变化，请重试");
-        ensure!(standalone_install_dir(&local, &source)?.as_ref() == Some(&dest), "Claude 安装路径已变化");
-
-        overwrite_installation(package, &dest, release.pin)
-    })
-    .await??;
-    Ok(())
-}
-
-fn download_client() -> Result<Client> {
-    Ok(Client::builder()
-        .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(900))
-        .build()?)
-}
-
-async fn download_package(
-    client: &Client,
-    url: Url,
-    expected_bytes: u64,
-    sha256: &str,
-    file: &mut tokio::fs::File,
-) -> Result<()> {
-    #[cfg(test)]
-    ensure!(url.host_str() == Some("127.0.0.1"), "网络测试只能访问本地夹具");
-    let mut response = client.get(url).send().await.context("下载官方安装包失败")?;
-    ensure!(response.status() == StatusCode::OK, "下载官方安装包返回 HTTP {}", response.status());
-    ensure!(
-        response.content_length().is_none_or(|length| length == expected_bytes),
-        "官方安装包长度与版本清单不符"
-    );
-    let mut bytes = 0_u64;
-    let mut digest = Sha256::new();
-    while let Some(chunk) = response.chunk().await? {
-        bytes += chunk.len() as u64;
-        ensure!(bytes <= expected_bytes, "官方安装包超过固定大小");
-        digest.update(&chunk);
-        file.write_all(&chunk).await?;
-    }
-    ensure!(
-        bytes == expected_bytes && format!("{:x}", digest.finalize()) == sha256,
-        "官方安装包大小或 SHA-256 校验失败"
-    );
-    file.flush().await?;
-    Ok(())
-}
 
 fn overwrite_installation(reader: impl io::Read + io::Seek, destination: &Path, pin: WindowsDesktopPin<'_>) -> Result<()> {
     let mut zip = zip::ZipArchive::new(reader)?;
@@ -273,6 +262,9 @@ mod tests {
     use super::*;
     use std::fs::{File, OpenOptions};
     use std::io::{Cursor, Seek, Write};
+    use std::sync::Mutex;
+    use reqwest::Url;
+    use crate::download::Package;
     use std::net::TcpListener;
     use std::os::windows::fs::OpenOptionsExt;
 
@@ -305,14 +297,34 @@ mod tests {
         assert!(needs_update("5.11492.5", DESKTOP_VERSION));
         assert!(needs_update("6.28899.6", DESKTOP_VERSION));
         assert!(needs_update("18.19841.0.99", DESKTOP_VERSION));
+        assert!(needs_update("19.39161.4.0", DESKTOP_VERSION));
         assert!(!needs_update(DESKTOP_VERSION, DESKTOP_VERSION));
-        assert!(!needs_update("18.19841.1.0", DESKTOP_VERSION));
-        assert!(!needs_update("18.19841.1.1", DESKTOP_VERSION));
+        assert!(!needs_update("19.39161.7.0", DESKTOP_VERSION));
+        assert!(!needs_update("19.39161.7.1", DESKTOP_VERSION));
         assert!(!needs_update("18.19841", DESKTOP_VERSION));
         assert!(!needs_update("", DESKTOP_VERSION));
-        assert!(same_release("18.19841.1.0", DESKTOP_VERSION));
-        assert!(!same_release("18.19841.1.1", DESKTOP_VERSION));
+        assert!(same_release("19.39161.7.0", DESKTOP_VERSION));
+        assert!(!same_release("19.39161.7.1", DESKTOP_VERSION));
         assert!(!same_release("18.19841.2", DESKTOP_VERSION));
+    }
+
+    #[test]
+    fn newer_unknown_and_store_versions_are_not_used_or_downgraded() {
+        let root = tempfile::tempdir().unwrap();
+        let local = root.path();
+        let dest = local.join("Programs/Claude");
+        let source = dest.join("Claude.exe");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(&source, b"personal installation").unwrap();
+        let pin = fixture_pin("exe", "asar");
+        let managed = claude_local::desktop::windows_pinned_install_dir(local, DESKTOP_VERSION);
+        for version in ["20.0.1", "unknown", "19.39161.7.1"] {
+            assert_eq!(installation_target(local, &source, version, pin).unwrap(), managed);
+        }
+        assert_eq!(installation_target(local, &local.join("WindowsApps/Claude.exe"), DESKTOP_VERSION, pin).unwrap(), managed);
+        assert_eq!(installation_target(local, &source, "5.11492.5", pin).unwrap(), dest);
+        assert_eq!(installation_target(local, &source, DESKTOP_VERSION, pin).unwrap(), dest);
+        assert_eq!(fs::read(&source).unwrap(), b"personal installation");
     }
 
     #[test]
@@ -372,47 +384,54 @@ mod tests {
     #[tokio::test]
     async fn package_download_rejects_altered_bytes_and_redirects() {
         let url = desktop_packages::download_url("win32-x64").unwrap();
-        assert_eq!(url.host_str(), Some("downloads.claude.ai"));
-        assert!(url.path().starts_with("/releases/win32/x64/18.19841.1/"));
+        assert_eq!(url.host_str(), Some("download.yueziyue.uk"));
+        assert_eq!(url.path(), "/yclaude/desktop/19.39161.7/windows-x64.msix");
         assert!(url.path().ends_with(".msix"));
 
         let package = fixture_package();
-        let checksum = sha256(&package);
-        let client = Client::builder().no_proxy().redirect(Policy::none())
-            .timeout(Duration::from_secs(5)).build().unwrap();
-        for case in ["matching", "changed", "redirect"] {
-            let mut body = package.clone();
-            if case == "changed" {
-                body[0] ^= 1;
-            }
-            let response = if case == "redirect" {
-                b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/other-version\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
-            } else {
-                let mut headers = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()
-                ).into_bytes();
-                headers.extend(body);
-                headers
-            };
+        let checksum = Box::leak(sha256(&package).into_boxed_str());
+        for case in ["recover", "changed", "redirect"] {
             let server = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = Url::parse(&format!("http://{}/fixture", server.local_addr().unwrap())).unwrap();
+            let body = package.clone();
             let worker = std::thread::spawn(move || {
-                let (mut stream, _) = server.accept().unwrap();
-                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                let mut request = [0; 4096];
-                assert!((&mut stream).read(&mut request).unwrap() > 0);
-                stream.write_all(&response).unwrap();
+                for attempt in 1..=3 {
+                    let (mut stream, _) = server.accept().unwrap();
+                    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                    assert!(stream.read(&mut [0; 4096]).unwrap() > 0);
+                    if case == "redirect" {
+                        stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    } else {
+                        let mut bytes = body.clone();
+                        if case == "changed" || attempt == 1 {
+                            bytes[0] ^= 1;
+                        }
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
+                        stream.write_all(&bytes).unwrap();
+                        if case == "recover" && attempt == 2 { return; }
+                    }
+                }
             });
-            let mut downloaded = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
-            let result = download_package(&client, url, package.len() as u64, &checksum, &mut downloaded).await;
+            let events = Mutex::new(Vec::new());
+            let descriptor = Package {
+                component: "Desktop", version: DESKTOP_VERSION, url,
+                bytes: package.len() as u64, sha256: checksum,
+            };
+            let result = descriptor.download(tempfile::tempfile().unwrap(), &|p| events.lock().unwrap().push(p)).await;
             worker.join().unwrap();
-            assert_eq!(result.is_ok(), case == "matching", "{case}: {result:?}");
-            if case == "matching" {
-                let mut file = downloaded.into_std().await;
-                file.rewind().unwrap();
+            let events = events.into_inner().unwrap();
+            assert_eq!(events[0].bytes, 0);
+            assert_eq!(events.iter().filter(|p| p.phase == "retry").count(), if case == "recover" { 1 } else { 2 });
+            assert!(events.iter().all(|p| p.bytes <= p.total));
+            if case == "recover" {
+                let last = events.last().unwrap();
+                assert_eq!((last.attempt, last.bytes), (2, last.total));
                 let mut actual = Vec::new();
-                file.read_to_end(&mut actual).unwrap();
+                result.unwrap().read_to_end(&mut actual).unwrap();
                 assert_eq!(actual, package);
+            } else {
+                assert!(result.is_err());
+                assert!(!events.iter().any(|p| p.bytes == p.total));
             }
         }
     }

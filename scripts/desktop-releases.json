@@ -26,5 +26,50 @@
       "bytes": 413966225,
       "sha256": "dd349468cd1705cc73f34e392cb3f912e7723cc1af72786c5b77e55c4b4bd96e"
     }
+  },
+  "19.39161.4": {
+    "win32-x64": {
+      "path": "/releases/win32/x64/19.39161.4/Claude-bdcc341237f0c18e7a65968e2f60a781969860d6.msix",
+      "bytes": 332968440,
+      "sha256": "194a1ee75f8b8db88c1eb71388bf1d9b214a237cb70d865dff650c440452dedc",
+      "installedExeSha256": "e8483010ca1afa3dbba5ed0dd6cc5b513a0841d8cc32ce1dc4850e4672c17139",
+      "appAsarSha256": "d17010089baf67a4d707b3bc9f412cf6c7d2e7a753ac73fbb290ce641df9874c",
+      "code": {
+        "version": "2.1.353",
+        "sdk": "0.3.353",
+        "bytes": 132457205,
+        "sha256": "f5626b3f7bdebb2c75b182b5fb3073e83fb63b8f9b27a427ff6895fbeeb9b046",
+        "payloadBytes": 326468768,
+        "payloadSha256": "133e0a0bcd1da2ce0184474e050d8976e76b8697e499b46b537adb4af905c9db"
+      }
+    },
+    "darwin-arm64": {
+      "path": "/releases/darwin/universal/19.39161.4/Claude-bdcc341237f0c18e7a65968e2f60a781969860d6.zip",
+      "bytes": 441426173,
+      "sha256": "8cc99938dbd1f247a3be4ba34b5f264b33d8656a12e4126a0ecfbd7fb454dee2"
+    }
+  },
+  "19.39161.7": {
+    "win32-x64": {
+      "path": "/releases/win32/x64/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.msix",
+      "bytes": 333061466,
+      "sha256": "e326ee83884570e70643da1a87e19f128f3530ca4117310faaca918605d2bf10",
+      "installedExeSha256": "3eba4166a0de886a8d99e9208052bd782c161323857e5627be4eaf748e29a97d",
+      "appAsarSha256": "96e1545ecf658f9654bdcd6201a697b6656f0b8e70abacee7dcf4770963b10ad",
+      "code": {
+        "version": "2.1.354",
+        "sdk": "0.3.354",
+        "bytes": 133244463,
+        "sha256": "3c0bcad9fa80dc5c31343815bd265e524e1b0e1287d127e1da342611ee663047",
+        "payloadBytes": 328441504,
+        "payloadSha256": "93abcc68fac0d2ae8fd38ad83a4e87318b899e441faf9ab1403632f380bd874f"
+      }
+    },
+    "darwin-arm64": {
+      "path": "/releases/darwin/universal/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.zip",
+      "bytes": 441629485,
+      "sha256": "5265b8b87b72ee58b4412ead3fb6dcd438b27dece71f0cb2b9d71ce5fe4a866f",
+      "appAsarSha256": "a4b0bf07bbcf2c43dd06b5aaf7d682577e1e7163a3ae9e41859fb78646cdfab8"
+    }
   }
 }

@@ -29,7 +29,9 @@ import { ConnectorError, connectorRecord, createConnectorService } from "./conne
 import { createConversationService } from "./conversation-service.mjs";
 import { isPatchedStartupAsset, startupAssets } from "./scripts/patch-dictation-start.mjs";
 import { createGatewayStreamParser, createStateStore, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isPrivateFile, mergePoolModels, modelList, modelSelectors, isLocalNetworkHost, modelWindow, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig } from "./runtime.mjs";
-import { createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
+import { createFrameAssets, createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
+import { createArtifactService } from "./artifacts.mjs";
+import { createAttachmentApi } from "./attachments.mjs";
 import { createNativeTitles } from "./native-title.mjs";
 import { DIRECTORY_MARKETPLACE, installablePlugin, installedDirectoryRecord, libraryItem, pluginRecord, pluginRepository, zipSubtree } from "./plugins.mjs";
 import { createBlobStore, createProjectApi, withProjectContext, withProjectMessages } from "./projects.mjs";
@@ -168,6 +170,16 @@ const LOG = arg("log", "1") !== "0";
 const READY_FILE = process.env.CLAUDE_LOCAL_READY_FILE;
 const INSTANCE_ID = process.env.CLAUDE_LOCAL_INSTANCE_ID || crypto.randomUUID();
 const STATE_FILE = process.env.CLAUDE_LOCAL_STATE_FILE;
+// YClaude owns this store. Never enumerate or modify a separate Desktop profile.
+const frameAssets = runtime.managed && MODE === "mock"
+  ? createFrameAssets(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES)
+  : null;
+const localArtifacts = runtime.managed && MODE === "mock" && STATE_FILE
+  ? createArtifactService({
+      artifactRoot: path.join(path.dirname(STATE_FILE), "typed-artifacts"),
+      frameAssets,
+    })
+  : null;
 const DICTATION_WS_PATH = "/api/ws/speech_to_text/voice_stream";
 const DICTATION_HELPER_PATH = "/dictation/claude-stream";
 const MAX_DICTATION_WS_CONNECTIONS = 4;
@@ -422,6 +434,7 @@ const now = () => new Date().toISOString();
 const log = (...a) => LOG && console.log(`[${now()}]`, ...a);
 const nativeTitles = createNativeTitles({
   roots: JSON.parse(process.env.CLAUDE_LOCAL_DESKTOP_CODE_ROOTS || "[]"),
+  pin: JSON.parse(process.env.CLAUDE_LOCAL_CODE_PIN || "null"),
   port: () => listeningPort,
   model: runtime.smallModel,
   onUnavailable: (reason) => log("Native title unavailable:", reason),
@@ -461,8 +474,9 @@ function json(res, obj, code = 200, extraHeaders = {}) {
   res.end(body);
 }
 
-function activeOrgCookies() {
+function activeOrgCookies(req) {
   return [
+    ...attachmentApi.cookies(req),
     `org_uuid=${ORG.uuid}; Path=/; SameSite=Lax`,
     `active_org_uuid=${ORG.uuid}; Path=/; SameSite=Lax`,
     `last_active_org=${ORG.uuid}; Path=/; SameSite=Lax`,
@@ -472,7 +486,7 @@ function activeOrgCookies() {
 }
 
 function jsonWithActiveOrg(res, obj, code = 200) {
-  return json(res, obj, code, { "set-cookie": activeOrgCookies() });
+  return json(res, obj, code, { "set-cookie": activeOrgCookies(res.req) });
 }
 
 function health() {
@@ -483,30 +497,45 @@ function health() {
 }
 
 let readyWriteTimer;
-function writeReady() {
+let readyPublished = false;
+function scheduleReadyWrite(delay, attempt) {
+  readyWriteTimer = setTimeout(() => {
+    readyWriteTimer = undefined;
+    writeReady(attempt);
+  }, delay);
+  readyWriteTimer.unref();
+}
+
+function writeReady(attempt = 0) {
   if (!READY_FILE) return;
   const temporary = `${READY_FILE}.${process.pid}.tmp`;
   try {
     fs.mkdirSync(path.dirname(READY_FILE), { recursive: true, mode: 0o700 });
     fs.writeFileSync(temporary, `${JSON.stringify(health())}\n`, { mode: 0o600 });
+    fs.chmodSync(temporary, 0o600);
     fs.renameSync(temporary, READY_FILE);
-    fs.chmodSync(READY_FILE, 0o600);
-  } catch {
-    console.error("Claude local readiness could not be saved");
+    readyPublished = true;
+  } catch (error) {
+    // Windows 上短暂的文件占用会使原子替换失败。首次回执发出前宿主不会启动客户端，
+    // 因此不能依赖下一次请求触发重写。
+    const retry = attempt < 7 && ["EBUSY", "EACCES", "EPERM"].includes(error.code);
+    console.error(`Claude local readiness write failed: ${error.code} (${error.syscall ?? "write"}, attempt ${attempt + 1})`);
+    if (retry) return scheduleReadyWrite(Math.min(100 * 2 ** attempt, 1000), attempt + 1);
+    try { fs.unlinkSync(temporary); } catch {}
+    if (!readyPublished && runtime.managed) throw error;
   }
 }
 
 function noteClient() {
   lastClientAt = now();
-  if (!readyWriteTimer) {
-    readyWriteTimer = setTimeout(() => {
-      readyWriteTimer = undefined;
-      writeReady();
-    }, 500);
-    readyWriteTimer.unref();
-  }
+  if (!readyWriteTimer) scheduleReadyWrite(500, 0);
 }
 
+const attachmentApi = createAttachmentApi({ org: ORG.uuid, sessionKey: ACCOUNT.uuid + "-local-session", json });
+function removeConversation(uuid) {
+  attachmentApi.forget(uuid);
+  return CONV_STATE.delete(uuid);
+}
 const CONV_STATE = new Map();
 const NOTIFICATION_SETTINGS = new Map();
 const INSTALLED_PLUGINS = new Map(); // 插件 id → 安装时的目录记录
@@ -525,7 +554,7 @@ const projectApi = createProjectApi({
   changed: () => stateStore.flush(),
   conversations: () => [...CONV_STATE.values()],
   conversationRecord: (conv) => convToRest(conv),
-  removeConversation: (uuid) => CONV_STATE.delete(uuid),
+  removeConversation,
   json,
   readBody,
   decodeJsonBody,
@@ -928,7 +957,7 @@ function restTime(value, fallback) {
  * 会话详情里的消息。REST 的 /completion 记在 chat_messages；claudeai-rpc 记在 turns，
  * 两边都要能读出来，否则从另一条路径建的会话打开就是空的。
  */
-function restMessages(c) {
+function restMessages(c, req) {
   // 旧版状态文件可能把数组字段缺省或显式置为 null；新版前端会直接对其调用 .some()/.map()。
   const withArrays = (message) => ({
     ...message,
@@ -937,7 +966,7 @@ function restMessages(c) {
     attachments: Array.isArray(message?.attachments) ? message.attachments : [],
     sync_sources: Array.isArray(message?.sync_sources) ? message.sync_sources : [],
   });
-  if (c.chat_messages?.length) return c.chat_messages.map(withArrays);
+  if (c.chat_messages?.length) return c.chat_messages.map((m) => ({ ...withArrays(m), ...attachmentApi.describe(req, c, m) }));
   const messages = [];
   for (const turn of c.turns || []) {
     const created = restTime(turn.created, c.created_at);
@@ -955,7 +984,7 @@ function restMessages(c) {
   return messages;
 }
 
-function convToRest(c, { messages = false } = {}) {
+function convToRest(c, { messages = false, req } = {}) {
   if (!REST_CONV_TEMPLATE) {
     try {
       if (dataManaged) throw new Error("Managed mode uses synthetic data");
@@ -987,7 +1016,7 @@ function convToRest(c, { messages = false } = {}) {
     current_leaf_message_uuid: c.leafMessageId || c.current_leaf_message_uuid || null,
     live_status: live ? "running" : null,
     last_settled_at: live ? null : c.updated_at,
-    ...(messages ? { chat_messages: restMessages(c) } : {}),
+    ...(messages ? { chat_messages: restMessages(c, req) } : {}),
   };
 }
 
@@ -1012,8 +1041,17 @@ async function sessionTitle(description, emptyFallback) {
 }
 
 function mockApi(req, res, url) {
+  return handleMockApi(req, res, url).catch((error) => {
+    if (!res.headersSent) return attachmentApi.fail(res, error);
+    res.destroy();
+  });
+}
+
+async function handleMockApi(req, res, url) {
   const p = url.pathname.replace(/\/+$/, "");
   const method = req.method;
+
+  const artifacts = MAIN_WEB_HOSTS.test(url.hostname) ? localArtifacts : null;
 
   // Code 的上下文来自 CLI model_selector，不读取网页的 hard_limit。
   const selector = p.match(/^\/api\/(?:organizations\/[^/]+\/)?model_selector\/([^/]+)$/);
@@ -1030,7 +1068,7 @@ function mockApi(req, res, url) {
 
   const convGet = p.match(/\/chat_conversations\/([0-9a-f-]{36})$/);
   if (convGet && method === "GET") {
-    return json(res, convToRest(ensureConv(convGet[1]), { messages: true }));
+    return json(res, convToRest(ensureConv(convGet[1]), { messages: true, req }));
   }
 
   // 会话列表：静态模板 + 运行期动态会话（RPC 建的）合并，按更新时间倒序
@@ -1173,10 +1211,10 @@ function mockApi(req, res, url) {
     return json(res, { invoices: [], next_page: null });
   }
   if (method === "GET" && /^\/api\/organizations\/[^/]+\/user_artifacts$/.test(p)) {
-    return json(res, { artifacts: [] });
+    return json(res, { artifacts: artifacts?.artifacts.listArtifacts() ?? [] });
   }
   if (method === "GET" && /^\/api\/organizations\/[^/]+\/user_artifacts\/count$/.test(p)) {
-    return json(res, { count: 0 });
+    return json(res, { count: artifacts?.artifacts.listArtifacts().length ?? 0 });
   }
   if (method === "GET" && /^\/api\/frame\/frames(?:\/external)?$/.test(p)) {
     return json(res, { frames: [] });
@@ -1230,6 +1268,7 @@ function mockApi(req, res, url) {
   }
   if (!RESTRICT_EGRESS && pluginApi(req, res, url, p)) return;
   if (!RESTRICT_EGRESS && connectorApi(req, res, url, p)) return;
+  if (await attachmentApi.handle(req, res, url, p)) return;
   if (projectApi.handle(req, res, url, p)) return;
 
   // 分页/列表类接口：客户端会 flatMap 取 .items/.data，回 {} 会出 [undefined] 元素
@@ -1476,19 +1515,18 @@ function mockApi(req, res, url) {
       });
     }
     if (method === "DELETE") {
-      CONV_STATE.delete(convMatch[1]);
+      removeConversation(convMatch[1]);
       stateStore.flush();
       res.writeHead(204, { "content-length": 0 });
       return res.end();
     }
-    if (CONV_STATE.has(convMatch[1])) return json(res, convToRest(ensureConv(convMatch[1]), { messages: true }));
+    if (CONV_STATE.has(convMatch[1])) return json(res, convToRest(ensureConv(convMatch[1]), { messages: true, req }));
     return json(res, { error: "not found" }, 404);
   }
-  if (/\/completion$/.test(p)) {
-    const chunks = [];
-    req.on("data", (c) => chunks.push(c));
-    req.on("end", () => {
-      const body = decodeJsonBody(req, Buffer.concat(chunks));
+  if (/\/completion2?$/.test(p)) {
+    if (method !== "POST") return json(res, { error: "POST required" }, 405);
+    try {
+      const body = await attachmentApi.readCompletion(req);
       const prompt = (typeof body.prompt === "string" && body.prompt.trim() ? body.prompt : "")
         || firstUserText(body.messages)
         || firstUserText(body.message)
@@ -1497,6 +1535,8 @@ function mockApi(req, res, url) {
       const human = body.turn_message_uuids?.human_message_uuid || crypto.randomUUID();
       const asst = body.turn_message_uuids?.assistant_message_uuid || crypto.randomUUID();
       const convUuid = (p.match(/\/chat_conversations\/([0-9a-f-]{36})\/completion/) || [])[1];
+      const current = convUuid ? CONV_STATE.get(convUuid) ?? { uuid: convUuid, chat_messages: [] } : null;
+      const prepared = attachmentApi.prepare(req, url, current, body, human, prompt);
       const conv = convUuid ? ensureConv(convUuid) : null;
       const model = gatewayModel(runtime, body.model || conv?.model || process.env.GATEWAY_MODEL);
       if (conv && conv.model !== model) {
@@ -1523,7 +1563,8 @@ function mockApi(req, res, url) {
       });
       sendEv("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
       if (conv && !conv.chat_messages.some((m) => m.uuid === human)) {
-        pushMessage(conv, { uuid: human, sender: "human", text: prompt });
+        const message = pushMessage(conv, { uuid: human, sender: "human", text: prompt });
+        prepared.remember?.(message);
         if ((!conv.name || conv.name === "New conversation") && prompt.trim()) {
           const compact = prompt.replace(/\s+/g, " ").trim();
           conv.name = compact.length > 30 ? `${compact.slice(0, 30)}…` : compact;
@@ -1548,9 +1589,7 @@ function mockApi(req, res, url) {
         model,
         max_tokens: 4096,
         stream: true,
-        messages: conv ? conv.chat_messages.map((message) => ({
-          role: message.sender === "human" ? "user" : "assistant", content: message.text,
-        })) : [{ role: "user", content: prompt }],
+        messages: prepared.messages,
       }, projectApi.context(conv?.project_uuid)));
       const target = gatewayTarget(runtime, "/v1/messages");
       const greq = gatewayRequest(
@@ -1606,7 +1645,10 @@ function mockApi(req, res, url) {
       greq.on("error", (e) => fail(e.message));
       res.on("close", () => { if (!settled) { settled = true; greq.destroy(); } });
       greq.end(payload);
-    });
+    } catch (err) {
+      if (!res.headersSent) return attachmentApi.fail(res, err);
+      res.destroy();
+    }
     return;
   }
   // 这两个接口 Claude 用 zod 校验：通用兜底的 {} 会报「Invalid BFF response format」，
@@ -1665,6 +1707,9 @@ function allowOfficialAsset(req, url) {
       Number(req.headers["content-length"] || 0) !== 0 || /%(?:00|25|2f|5c)/i.test(url.pathname)) return false;
   const { hostname, pathname } = url;
   if (hostname === "downloads.claude.ai") {
+    // Windows YClaude provisions the verified host CLI itself. Do not let Desktop
+    // switch targets by fetching a release pointer, manifest or another binary.
+    if (process.platform === "win32" && pathname.startsWith("/claude-code-releases/")) return false;
     return /^\/(?:claude-(?:code|ssh)-releases|vms\/linux)\/[\w./-]+$/.test(pathname) ||
       /^\/model-catalog\/v1\/catalog\.json(?:\.raw-sig\.json)?$/.test(pathname);
   }
@@ -2562,7 +2607,15 @@ function handle(req, res, hostHeader) {
     res.writeHead(204, { "cache-control": "no-store" });
     return res.end();
   }
-  const isMainClaudeHost = /^(claude\.ai|www\.claude\.ai|claude\.com|www\.claude\.com)$/.test(hostName);
+  const isMainClaudeHost = MAIN_WEB_HOSTS.test(hostName);
+  if (isMainClaudeHost && localArtifacts) {
+    try {
+      if (localArtifacts.handleDesktopRequest(req, res, url)) return;
+    } catch {
+      if (res.headersSent) return res.destroy();
+      return json(res, { error: "artifact_unavailable" }, 500);
+    }
+  }
   if (MODE === "mock" && req.method === "GET" &&
       (isMainClaudeHost || hostName === "api.anthropic.com") &&
       /^\/api\/(?:organizations\/[^/]+\/)?model_selector\/[^/]+\/?$/.test(url.pathname)) {
@@ -2872,7 +2925,7 @@ function handle(req, res, hostHeader) {
       "content-type": "text/html; charset=utf-8",
       "content-length": shell.length,
       "cache-control": "no-store",
-      ...(url.pathname === "/new" ? { "set-cookie": activeOrgCookies() } : {}),
+      ...(url.pathname === "/new" ? { "set-cookie": activeOrgCookies(res.req) } : {}),
     });
     return res.end(shell);
   }
@@ -2884,7 +2937,7 @@ function handle(req, res, hostHeader) {
       res.writeHead(200, {
         "content-type": "text/html; charset=utf-8",
         "content-length": body.length,
-        "set-cookie": activeOrgCookies(),
+        "set-cookie": activeOrgCookies(res.req),
       });
       return res.end(body);
     }
@@ -3311,7 +3364,14 @@ outer.on("connect", (req, clientSocket, head) => {
       return clientSocket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     }
   }
-  const [host, port = "443"] = req.url.split(":");
+  // CONNECT 的 IPv6 地址带方括号。端口越界会让 net.connect 同步抛错，
+  // 此时 socket 上的 error 监听还没装上，整个本地代理都会退出。
+  const target = /^(?:\[([^\]]+)\]|([^\s:\[\]@/?#]+))(?::(\d+))?$/.exec(req.url);
+  const port = Number(target?.[3] ?? 443);
+  if (!target || (target[1] && !net.isIPv6(target[1])) || port < 1 || port > 65535) {
+    return clientSocket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+  }
+  const host = target[1] || target[2];
   // 非 claude 域名：TCP 直通，不终止 TLS（保证 CDN / 其他服务不受影响）
   if (!MITM_HOSTS.test(host)) {
     log(`PASS-THROUGH CONNECT ${host}:${port}`);
@@ -3345,6 +3405,8 @@ function shutdown() {
   stopping = true;
   clearTimeout(readyWriteTimer);
   stateStore.flush();
+  frameAssets?.close();
+  officialAssets?.close();
   outer.close(() => process.exit(0));
   for (const socket of clientSockets) socket.destroy();
   setTimeout(() => process.exit(0), 1000).unref();

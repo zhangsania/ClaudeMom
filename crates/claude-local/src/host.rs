@@ -62,6 +62,16 @@ pub trait Host: Send + Sync {
     /// Adds host-specific options to the Desktop process.
     fn configure_desktop_launch(&self, _command: &mut Command) {}
 
+    #[cfg(windows)]
+    fn verify_desktop_launch(&self, _source: &std::path::Path) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn desktop_code_pin(&self) -> Option<(&'static str, &'static str)> {
+        None
+    }
+
     #[cfg(target_os = "windows")]
     fn windows_desktop_pin(&self) -> Option<crate::desktop::WindowsDesktopPin<'static>> {
         None

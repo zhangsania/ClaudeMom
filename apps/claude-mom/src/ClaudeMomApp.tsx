@@ -5,14 +5,76 @@ import { Check, Download, Eye, EyeOff, Loader2, Play, RefreshCw, ShieldCheck, Sq
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { GATEWAY_URL, SOURCE_LABELS, WINDOW_PRESETS, claudeState, formatWindow, isOk, modelLabel, normalizeModels, profileProblem, setupSteps, type ClaudeStatus, type CommandResult, type UpstreamBook, type UpstreamModel, type UpstreamProfile } from "./model";
 import { checkForUpdate, currentVersion, installUpdate, type UpdateState } from "./updates";
+import desktopReleases from "../../../scripts/desktop-releases.json";
+
+const desktopVersion = "19.39161.7";
+const codeVersion = desktopReleases[desktopVersion]["win32-x64"].code.version;
 
 type Notice = { text: string; tone: "ok" | "error" } | null;
 type ClaudeAction = "launch" | "stop" | "trust";
 type DesktopDownload = "win32-x64" | "darwin-arm64";
+type PackageProgress = {
+  component: "Desktop" | "Code";
+  version: string;
+  phase: "check" | "download" | "retry" | "install" | "launch";
+  attempt: number;
+  bytes: number;
+  total: number;
+};
+
+function PackageStatus({ progress }: { progress: PackageProgress }) {
+  const { component, version, phase, attempt, bytes, total } = progress;
+  const percent = phase === "download" && total > 0 ? Math.floor(bytes * 100 / total) : undefined;
+  const label = {
+    check: "正在校验", download: attempt > 1 ? `重新下载（第 ${attempt} 次）` : "正在下载",
+    retry: "下载失败，准备重试", install: "正在安装并校验", launch: "正在启动",
+  }[phase];
+  const mib = (n: number) => (n / 1048576).toFixed(1);
+  return (
+    <div className="cm-package">
+      <div>
+        <span role="status">{label} · {component} {version}</span>
+        {percent !== undefined ? <span>{mib(bytes)} / {mib(total)} MiB · {percent}%</span> : null}
+      </div>
+      <progress aria-label={`${component} ${label}`} max={100} value={percent} />
+    </div>
+  );
+}
 type GroupMenu = { profile: UpstreamProfile; trigger: HTMLButtonElement; x: number; y: number };
 type KeyImport = { id?: string; message: string; success: boolean };
 
 const errorText = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
+
+function ErrorNotice({ text, dismiss }: { text: string; dismiss: () => void }) {
+  const [feedback, setFeedback] = useState("");
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setFeedback("已复制");
+    } catch {
+      setFeedback("请选中错误信息手动复制");
+    }
+  };
+  const openLogs = async () => {
+    try {
+      await invoke("claude_mom_open_log_folder");
+      setFeedback("");
+    } catch (cause) {
+      setFeedback(errorText(cause));
+    }
+  };
+  return (
+    <div className="cm-error-notice">
+      <div role="alert">{text}</div>
+      <div className="cm-error-actions">
+        <button className="cm-link" type="button" onClick={copy}>复制错误</button>
+        <button className="cm-link" type="button" onClick={openLogs}>打开日志目录</button>
+        <span role="status">{feedback}</span>
+        <button className="cm-link" type="button" onClick={dismiss}>关闭</button>
+      </div>
+    </div>
+  );
+}
 
 export function ClaudeMomApp() {
   const [book, setBook] = useState<UpstreamBook>({ profiles: [], activeId: null });
@@ -20,6 +82,7 @@ export function ClaudeMomApp() {
   const [draft, setDraft] = useState<UpstreamProfile | null>(null);
   const [status, setStatus] = useState<ClaudeStatus | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [progress, setProgress] = useState<PackageProgress | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
   const [groupMenu, setGroupMenu] = useState<GroupMenu | null>(null);
   const pending = useRef(false);
@@ -54,10 +117,9 @@ export function ClaudeMomApp() {
   }, [groupMenu]);
 
   const say = (text: string, tone: "ok" | "error" = "ok") => setNotice(text ? { text, tone } : null);
-  // 提示过一会儿自己消失：成功的 5 秒，出错的 12 秒。
   useEffect(() => {
-    if (!notice) return;
-    const timer = setTimeout(() => setNotice(null), notice.tone === "error" ? 12000 : 5000);
+    if (notice?.tone !== "ok") return;
+    const timer = setTimeout(() => setNotice(null), 5000);
     return () => clearTimeout(timer);
   }, [notice]);
   const [version, setVersion] = useState("");
@@ -90,14 +152,6 @@ export function ClaudeMomApp() {
     } catch (cause) {
       setUpdate({ phase: "failed", message: errorText(cause) });
       say(`更新失败：${errorText(cause)}`, "error");
-    }
-  };
-
-  const openDesktopDownload = async (platform: DesktopDownload) => {
-    try {
-      await invoke("open_desktop_download", { platform });
-    } catch (cause) {
-      say(`打开下载链接失败：${errorText(cause)}`, "error");
     }
   };
 
@@ -165,19 +219,36 @@ export function ClaudeMomApp() {
 
   /** 同一时间只做一件事；结束后刷新状态。 */
   const run = async <T,>(label: string, task: () => Promise<T>): Promise<T | undefined> => {
-    if (pending.current) return undefined;
+    if (pending.current || update.phase === "downloading") return undefined;
     pending.current = true;
     setBusy(label);
+    let unlisten: UnlistenFn | undefined;
+    let finished = false;
     try {
+      if (label === "launch" || label === "download") {
+        setNotice(null);
+        unlisten = await listen<PackageProgress>("yclaude-package-progress", ({ payload }) => {
+          if (!finished) setProgress(payload);
+        });
+      }
       return await task();
     } catch (cause) {
       say(errorText(cause), "error");
       return undefined;
     } finally {
+      finished = true;
+      unlisten?.();
+      setProgress(null);
       pending.current = false;
       setBusy(null);
     }
   };
+
+  const openDesktopDownload = (platform: DesktopDownload) =>
+    run("download", async () => {
+      const path = await invoke<string>("open_desktop_download", { platform });
+      say(`已校验并保存到：${path}`);
+    });
 
   const claudeAction = (action: ClaudeAction) =>
     run(action, async () => {
@@ -324,7 +395,7 @@ export function ClaudeMomApp() {
           <div className="cm-about">
             <span>{version ? `YClaude ${version}` : "YClaude"}</span>
             {update.phase === "available" ? (
-              <button className="cm-link" onClick={() => void runInstall()} type="button">更新到 {update.version}</button>
+              <button className="cm-link" disabled={busy !== null} onClick={() => void runInstall()} type="button">更新到 {update.version}</button>
             ) : update.phase === "downloading" ? (
               <span role="status">正在更新{update.percent != null ? ` · ${update.percent}%` : "…"}</span>
             ) : (
@@ -333,12 +404,13 @@ export function ClaudeMomApp() {
               </button>
             )}
           </div>
-          <div className="cm-desktop-downloads" role="group" aria-label="Claude Desktop 18.19841.1 下载">
-            <span className="cm-desktop-download-title">Claude Desktop 18.19841.1</span>
-            <button className="cm-link" onClick={() => void openDesktopDownload("win32-x64")} title="下载 Windows x64 官方安装包（.msix）" type="button">
+          <div className="cm-desktop-downloads" role="group" aria-label={`Claude Desktop ${desktopVersion} 下载`}>
+            <span className="cm-desktop-download-title">Claude Desktop {desktopVersion}</span>
+            <span className="cm-desktop-download-title">Claude Code {codeVersion}</span>
+            <button className="cm-link" disabled={busy !== null || update.phase === "downloading"} onClick={() => void openDesktopDownload("win32-x64")} title="下载 Windows x64 官方安装包（.msix）" type="button">
               <Download aria-hidden="true" />Windows x64
             </button>
-            <button className="cm-link" onClick={() => void openDesktopDownload("darwin-arm64")} title="下载 Mac Apple Silicon 官方独立包（.zip）" type="button">
+            <button className="cm-link" disabled={busy !== null || update.phase === "downloading"} onClick={() => void openDesktopDownload("darwin-arm64")} title="下载 Mac Apple Silicon 官方独立包（.zip）" type="button">
               <Download aria-hidden="true" />Mac Apple Silicon
             </button>
           </div>
@@ -375,12 +447,13 @@ export function ClaudeMomApp() {
             {showStop ? (
               <button className="cm-btn" disabled={busy !== null} onClick={() => void claudeAction("stop")} type="button"><Square />停止</button>
             ) : null}
-            <button className="cm-btn cm-btn-primary" disabled={busy !== null || !canLaunch || Boolean(status?.claudeRunning)} onClick={() => void claudeAction("launch")} title={status?.claudeRunning ? "先完全退出 Claude 再启动" : undefined} type="button">
+            <button className="cm-btn cm-btn-primary" disabled={busy !== null || update.phase === "downloading" || !canLaunch || Boolean(status?.claudeRunning)} onClick={() => void claudeAction("launch")} title={status?.claudeRunning ? "先完全退出 Claude 再启动" : undefined} type="button">
               {busy === "launch" ? <Loader2 className="cm-spin" /> : <Play />}启动 Claude
             </button>
           </div>
         </header>
 
+        {progress ? <PackageStatus progress={progress} /> : null}
         {steps.length || status?.needsRestart || status?.warning ? (
           <div className="cm-banners">
             {steps.map((step) => (
@@ -421,10 +494,13 @@ export function ClaudeMomApp() {
           )}
         </section>
 
+        {notice?.tone === "error" ? (
+          <ErrorNotice key={notice.text} text={notice.text} dismiss={() => setNotice(null)} />
+        ) : null}
         <footer className="cm-status">
           <span>{status?.port ? `本地服务 · 端口 ${status.port}` : "本地服务未运行"}</span>
-          {notice ? (
-            <span className="cm-notice" data-tone={notice.tone} role={notice.tone === "error" ? "alert" : "status"}>
+          {notice?.tone === "ok" ? (
+            <span className="cm-notice" role="status">
               {notice.text}
               <button aria-label="关闭提示" onClick={() => setNotice(null)} type="button"><X /></button>
             </span>

@@ -2,6 +2,7 @@
 
 mod commands;
 mod desktop_packages;
+mod download;
 #[cfg(target_os = "windows")]
 mod desktop_update;
 mod host;
@@ -64,6 +65,7 @@ pub fn run() {
             commands::claude_local_status,
             commands::claude_local_action,
             commands::open_desktop_download,
+            commands::claude_mom_open_log_folder,
             commands::claude_mom_load,
             commands::claude_mom_save_profile,
             commands::claude_mom_delete_profile,

@@ -8,49 +8,72 @@ use reqwest::Url;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{REPARSE_POINT, download_client, download_package};
+use super::REPARSE_POINT;
+use crate::download::{Package, Report};
 
-const VERSION: &str = "2.1.334";
-const DOWNLOAD_URL: &str =
-    "https://downloads.claude.ai/claude-code-releases/2.1.334/win32-x64/claude.exe.zst";
-const ARCHIVE_BYTES: u64 = 150_220_934;
-const ARCHIVE_SHA: &str = "1e0f0968ccce1f176eb083546454e3d9259ad0c8f24d218982a211851a0c8a21";
-const PAYLOAD_BYTES: u64 = 419_112_096;
-const PAYLOAD_SHA: &str = "2d475c75332dfeb351a5b3596afdef2d9c9a221364b8c975c52bf350a3f62886";
+const VERSION: &str = "2.1.354";
+const ARCHIVE_BYTES: u64 = 133_244_463;
+const ARCHIVE_SHA: &str = "3c0bcad9fa80dc5c31343815bd265e524e1b0e1287d127e1da342611ee663047";
+const PAYLOAD_BYTES: u64 = 328_441_504;
+const PAYLOAD_SHA: &str = "93abcc68fac0d2ae8fd38ad83a4e87318b899e441faf9ab1403632f380bd874f";
 
-pub(super) async fn prepare(verify_desktop: impl Fn() -> Result<()> + Send + 'static) -> Result<()> {
-    let (data, ready, verify_desktop) = tauri::async_runtime::spawn_blocking(move || {
-        verify_desktop()?;
-        let roaming = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .context("无法定位当前用户的 APPDATA")?;
-        let data = data_dir(&roaming)?;
+pub(crate) fn code_pin() -> (&'static str, &'static str) {
+    (VERSION, ARCHIVE_SHA)
+}
+
+fn desktop_data() -> Result<PathBuf> {
+    let roaming = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .context("无法定位当前用户的 APPDATA")?;
+    ensure!(!roaming.to_string_lossy().starts_with(r"\\"), "不支持重定向的 Desktop 数据目录");
+    data_dir(&roaming)
+}
+
+pub(super) fn verify_installed() -> Result<()> {
+    ensure!(cache_ready(&desktop_data()?.join("claude-code"))?,
+        "Claude Code 缓存与锁定版本 {VERSION} 不符，请重新启动以修复");
+    Ok(())
+}
+
+pub(super) struct Prepared {
+    data: PathBuf,
+    stage: tempfile::TempDir,
+}
+
+impl Prepared {
+    pub fn install(self) -> Result<()> {
+        ensure!(self.data == desktop_data()?, "Desktop 数据目录已变化");
+        replace_cache(&self.data, &self.stage.path().join("claude-code"))?;
+        verify_installed()
+    }
+}
+
+pub(super) async fn prepare(report: Report<'_>) -> Result<Option<Prepared>> {
+    use crate::desktop_packages::DOWNLOAD_ORIGIN;
+    let package = Package {
+        component: "Code", version: VERSION, url: Url::parse(&format!("{DOWNLOAD_ORIGIN}/code/{VERSION}/windows-x64.exe.zst"))?,
+        bytes: ARCHIVE_BYTES, sha256: ARCHIVE_SHA,
+    };
+    package.stage(report, "check");
+    let (data, ready) = tauri::async_runtime::spawn_blocking(move || {
+        let data = desktop_data()?;
         let ready = cache_ready(&data.join("claude-code"))?;
-        Ok::<_, anyhow::Error>((data, ready, verify_desktop))
+        Ok::<_, anyhow::Error>((data, ready))
     })
     .await??;
     if ready {
-        return Ok(());
+        return Ok(None);
     }
 
-    let mut archive = tokio::fs::File::from_std(tempfile::tempfile_in(&data)?);
-    download_package(
-        &download_client()?,
-        Url::parse(DOWNLOAD_URL)?,
-        ARCHIVE_BYTES,
-        ARCHIVE_SHA,
-        &mut archive,
-    )
-    .await?;
-    let mut archive = archive.into_std().await;
+    let mut archive = package.download(tempfile::tempfile_in(&data)?, report).await?;
+    package.stage(report, "install");
     tauri::async_runtime::spawn_blocking(move || {
         archive.seek(SeekFrom::Start(0))?;
         let stage = tempfile::tempdir_in(&data)?;
         let prepared = stage.path().join("claude-code");
         stage_cache(archive, &prepared, PAYLOAD_BYTES, PAYLOAD_SHA)?;
-        verify_desktop()?;
-        replace_cache(&data, &prepared)
+        Ok(Some(Prepared { data, stage }))
     })
     .await?
 }
@@ -175,7 +198,16 @@ fn replace_cache(data: &Path, prepared: &Path) -> Result<()> {
         Ok(_) => {
             ensure_dir(&cache)?;
             ensure!(cache.canonicalize()? == cache, "Claude Code 缓存路径已变化");
-            fs::remove_dir_all(&cache).context("无法删除旧 Claude Code 缓存")?;
+            let previous = tempfile::tempdir_in(data)?;
+            let backup = previous.path().join("previous");
+            fs::rename(&cache, &backup).context("无法移出旧 Claude Code 缓存，请完全退出 Claude")?;
+            if let Err(error) = fs::rename(prepared, &cache) {
+                if fs::rename(&backup, &cache).is_err() {
+                    anyhow::bail!("旧 Claude Code 缓存已保留在 {}", previous.keep().display());
+                }
+                return Err(error).context("无法写入已校验的 Claude Code 缓存");
+            }
+            return Ok(());
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -187,6 +219,18 @@ fn replace_cache(data: &Path, prepared: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn embedded_engine_and_desktop_must_match() {
+        use crate::desktop_packages::{DESKTOP_VERSION, package_for};
+        let code = &package_for(DESKTOP_VERSION, "win32-x64").unwrap()["code"];
+        assert_eq!(code["version"], VERSION);
+        assert_eq!(code["sdk"], "0.3.354");
+        assert_eq!(code["bytes"], ARCHIVE_BYTES);
+        assert_eq!(code["sha256"], ARCHIVE_SHA);
+        assert_eq!(code["payloadBytes"], PAYLOAD_BYTES);
+        assert_eq!(code["payloadSha256"], PAYLOAD_SHA);
+    }
 
     fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -206,6 +250,14 @@ mod tests {
         assert!(stage_cache(Cursor::new(payload.clone()), stage.path(), 7, PAYLOAD_SHA).is_err());
         assert!(stage_cache(Cursor::new(payload), stage.path(), 1, PAYLOAD_SHA).is_err());
         assert!(cache.join("2.1.335").is_dir());
+    }
+
+    #[test]
+    fn failed_swap_preserves_existing_cache() {
+        let (_dir, data, cache) = setup();
+        assert!(replace_cache(&data, &data.join("missing")).is_err());
+        assert!(cache.join("2.1.335").is_dir());
+        assert_eq!(fs::read(data.join("session-example")).unwrap(), b"untouched");
     }
 
     #[test]

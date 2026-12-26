@@ -5,16 +5,30 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { createNativeTitles } from "./native-title.mjs";
+import { createNativeTitles, findDesktopCode } from "./native-title.mjs";
 
-async function installFixture(root) {
-  const install = path.join(root, "2.1.325", "a".repeat(12));
+async function installFixture(root, version = "2.1.325") {
+  const install = path.join(root, version, "a".repeat(12));
   const binary = process.platform === "win32" ? "claude.exe" : "claude";
   await fs.mkdir(install, { recursive: true });
   await fs.writeFile(path.join(install, ".verified"), "a".repeat(64));
   await fs.writeFile(path.join(install, binary), "");
   return fs.realpath(path.join(install, binary));
 }
+
+test("a pinned Desktop never selects a newer CLI or a different build", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "title-pin-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const pin = { version: "2.1.354", checksum: "a".repeat(64) };
+  await installFixture(root, "2.1.353");
+  const newer = await installFixture(root, "2.1.355");
+  assert.equal(await findDesktopCode([root], pin), null);
+  const pinned = await installFixture(root, pin.version);
+  assert.equal(await findDesktopCode([root]), newer);
+  assert.equal(await findDesktopCode([root], pin), pinned);
+  await fs.writeFile(path.join(path.dirname(pinned), ".verified"), "a".repeat(12) + "b".repeat(52));
+  assert.equal(await findDesktopCode([root], pin), null);
+});
 
 test("titles use the untouched native SDK command and revoke the job credential on exit", async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "title-fixture-"));

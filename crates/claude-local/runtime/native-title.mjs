@@ -8,7 +8,7 @@ const TITLE_TIMEOUT_MS = 30_000;
 const MAX_TITLE_JOBS = 2;
 const SDK_OUTPUT_LIMIT = 1 << 20;
 
-export async function findDesktopCode(roots) {
+export async function findDesktopCode(roots, pin) {
   const executable = process.platform === "win32"
     ? ["claude.exe"]
     : ["claude.app/Contents/MacOS/claude", "claude"];
@@ -17,11 +17,13 @@ export async function findDesktopCode(roots) {
     const versions = (await entries(root)).filter((entry) => entry.isDirectory() && /^\d+\.\d+\.\d+$/.test(entry.name));
     versions.sort((a, b) => b.name.localeCompare(a.name, "en", { numeric: true }));
     for (const version of versions) {
+      if (pin && version.name !== pin.version) continue;
       const directory = path.join(root, version.name);
       for (const slot of await entries(directory)) {
         if (!slot.isDirectory() || !/^[0-9a-f]{12}$/.test(slot.name)) continue;
         const install = path.join(directory, slot.name);
         const digest = (await fs.readFile(path.join(install, ".verified"), "utf8").catch(() => "")).trim();
+        if (pin && digest !== pin.checksum) continue;
         if (!/^[0-9a-f]{64}$/.test(digest) || !digest.startsWith(slot.name)) continue;
         for (const name of executable) {
           const bin = await fs.realpath(path.join(install, name)).catch(() => null);
@@ -106,7 +108,7 @@ function sdkTitle(binary, description, model, options, spawnCli) {
   });
 }
 
-export function createNativeTitles({ roots, port, model, spawnCli = spawn, onUnavailable = () => {} }) {
+export function createNativeTitles({ roots, pin, port, model, spawnCli = spawn, onUnavailable = () => {} }) {
   const keys = new Set();
   let jobs = 0;
   return {
@@ -117,7 +119,7 @@ export function createNativeTitles({ roots, port, model, spawnCli = spawn, onUna
       const key = randomBytes(32).toString("hex");
       let directory;
       try {
-        const binary = await findDesktopCode(roots);
+        const binary = await findDesktopCode(roots, pin);
         if (!binary) {
           onUnavailable("Desktop Code is not ready");
           return null;

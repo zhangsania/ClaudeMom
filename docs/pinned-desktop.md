@@ -1,14 +1,15 @@
 # Claude Desktop pin and message forwarding
 
-In YClaude, the Windows x64 and Mac Apple Silicon downloads are at the bottom
-of Claude Settings. Windows uses a `.nupkg` package; macOS uses a ZIP containing
-`Claude.app`. For a download with size and SHA-256 verification, use Node.js 22
-or newer from the source checkout:
+YClaude 0.1.30 pins Claude Desktop **19.39161.7**, Code **2.1.354** and
+Agent SDK **0.3.354**. The Windows x64 MSIX and macOS Universal ZIP contain
+the same engine manifest commit, `953b9dcc1f3e9f855ae1ace54305cac95e733823`.
+The supported Mac target is Apple Silicon. The Desktop download buttons
+show both pinned versions. From a source checkout with Node.js 22 or newer:
 
 ```text
 node scripts/download-desktop.mjs --list
-node scripts/download-desktop.mjs --version 5.11492.5 --platform win32-x64 --dest desktop-downloads
-node scripts/download-desktop.mjs --version 5.11492.5 --platform darwin-arm64 --dest desktop-downloads
+node scripts/download-desktop.mjs --version 19.39161.7 --platform win32-x64 --dest desktop-downloads
+node scripts/download-desktop.mjs --version 19.39161.7 --platform darwin-arm64 --dest desktop-downloads
 ```
 
 The downloader saves the official Windows update package or macOS application
@@ -17,18 +18,28 @@ version, and does not install or run Claude Desktop. To add another version,
 verify its official package URL, size and SHA-256, then add an entry to
 `scripts/desktop-releases.json`.
 
-On Windows, YClaude looks first for a standalone copy that matches the pinned
-executable and core `resources/app.asar` hashes, then for other standalone
-installations. It can still use an existing Store installation if no standalone
-copy is found. On macOS it looks for `Claude.app` in `/Applications` and then
-`~/Applications`.
+The in-app downloader expects these files below the configured download origin.
+Stage the verified files before distributing a build.
 
-When launching an older Windows x64 Desktop, ClaudeMom downloads only the
-pinned standalone release, verifies its length and SHA-256, and stages it
-in the current user's `Programs\ClaudeMom\Desktop-5.11492.5` directory.
-The existing installation remains intact. A matching or newer version
-does not trigger an automatic download or downgrade. Failed downloads and
-installs stop that launch and leave the existing copy intact.
+- `desktop/19.39161.7/windows-x64.msix`
+- `desktop/19.39161.7/macos-universal.zip`
+- `code/2.1.354/windows-x64.exe.zst`
+
+On Windows x64, launch requires an existing Desktop installation. YClaude
+checks the version, executable and `resources/app.asar` hashes and verifies the
+compressed and decoded Code package. An eligible older standalone installation
+is updated in place, replacing the executable last. An interrupted installation
+may require a retry. Store, newer or unrecognized installations are left in
+place and a separate managed copy is used. Verification failure stops launch.
+On macOS the ZIP is available for manual installation. Automatic repair and
+Code cache replacement apply to Windows x64 only.
+
+Selected changes from BigPizzaV3/ClaudeMom at `389872096d3cdc3d7dedbe98aa63593788a0456f`
+cover Windows discovery, Node launchers and local artifact management. Managed
+Desktop keeps its own `typed-artifacts` directory beside the state file. Restricted
+preview uses a sandboxed, script-free iframe. HTML, ZIP and single-file downloads
+retain the original content. Treat downloaded files as untrusted when opening
+them outside the viewer. This integration adds no external content hosts.
 
 ClaudeMom keeps incoming `POST /v1/messages` bodies byte for byte by default.
 The gateway must accept the model ID supplied by the client. Set

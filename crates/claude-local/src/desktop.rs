@@ -168,17 +168,38 @@ fn find_default_windows_desktop(
             }
         }
     }
-    let aliases = [
-        local.join(r"Microsoft\WindowsApps\claude-desktop.exe"),
-        local.join(r"Microsoft\WindowsApps\Claude_pzs8sxrjxfjjc\claude-desktop.exe"),
-    ];
-    if let Some(path) = aliases.iter().chain(standalone).find(|path| path.is_file()) {
-        return Ok(path.clone());
+    if let Some(path) = claude_msix_aliases(local)
+        .next()
+        .or_else(|| standalone.iter().find(|path| path.is_file()).cloned())
+        .or_else(|| squirrel_app(&local.join("AnthropicClaude")))
+    {
+        return Ok(path);
     }
     // 查询失败不是「未安装」，明确返回错误，避免把超时误报成未安装。
     let output = query?;
     ensure!(output.status.success(), "无法检测 Claude 安装位置，请检查 Windows 应用包服务后重试");
     Ok(local.join(r"Programs\Claude\Claude.exe"))
+}
+
+/// Squirrel 安装（官网 exe）：根目录下的 `claude.exe` 只是启动器，真正的应用在 `app-<版本>\claude.exe`，
+/// `resources\` 就在它旁边。自更新后会并存多个 `app-*`，取版本号最大的那个。
+#[cfg(any(target_os = "windows", test))]
+fn squirrel_app(root: &Path) -> Option<PathBuf> {
+    fs::read_dir(root)
+        .ok()?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let version = name.get(..4).filter(|prefix| prefix.eq_ignore_ascii_case("app-"))
+                .map(|_| &name[4..])?
+                .split('.')
+                .map(|part| part.parse::<u64>().ok())
+                .collect::<Option<Vec<_>>>()?;
+            let exe = entry.path().join("claude.exe");
+            exe.is_file().then_some((version, exe))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, exe)| exe)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -210,6 +231,21 @@ fn claude_package_locations(bytes: &[u8]) -> Result<Vec<String>> {
         .collect())
 }
 
+const MSIX_ALIASES: [&str; 2] = ["claude-desktop.exe", "claude-desktop-msstore.exe"];
+
+/// 安装探测与包内 exe 被拒绝访问后的重试共用同一组已注册别名。
+#[cfg(any(windows, test))]
+pub(crate) fn claude_msix_aliases(local: &Path) -> impl Iterator<Item = PathBuf> {
+    let root = local.join("Microsoft").join("WindowsApps");
+    ["", "Claude_pzs8sxrjxfjjc", "AnthropicPBC.Claude_fnn82j28hfe8t"]
+        .into_iter()
+        .flat_map(move |family| {
+            let dir = root.join(family);
+            MSIX_ALIASES.map(|name| dir.join(name))
+        })
+        .filter(|path| path.is_file())
+}
+
 /// 是否是 Windows 应用商店（MSIX）版 Claude 的入口；其它平台恒为否（路径里不会有 WindowsApps）。
 pub fn is_claude_msix_path(path: &Path) -> bool {
     let text = path.to_string_lossy().replace('/', "\\");
@@ -224,7 +260,8 @@ pub fn is_claude_msix_path(path: &Path) -> bool {
         return false;
     };
     let tail = &parts[index + 1..];
-    if tail.len() == 1 && tail[0].eq_ignore_ascii_case("claude-desktop.exe") {
+    let is_alias = |name: &str| MSIX_ALIASES.iter().any(|alias| name.eq_ignore_ascii_case(alias));
+    if tail.len() == 1 && is_alias(tail[0]) {
         return true; // 已注册的 App Execution Alias。
     }
     let Some(package) = tail.first() else {
@@ -239,7 +276,7 @@ pub fn is_claude_msix_path(path: &Path) -> bool {
         && ((tail.len() == 3
             && tail[1].eq_ignore_ascii_case("app")
             && tail[2].eq_ignore_ascii_case("Claude.exe"))
-            || (tail.len() == 2 && tail[1].eq_ignore_ascii_case("claude-desktop.exe")))
+            || (tail.len() == 2 && is_alias(tail[1])))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -321,6 +358,44 @@ mod tests {
         fs::write(&managed, b"different executable").unwrap();
         fs::remove_file(&standalone).unwrap();
         assert_eq!(select(true), store);
+    }
+
+    #[test]
+    fn squirrel_install_picks_newest_app_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("AnthropicClaude");
+        assert_eq!(squirrel_app(&root), None, "没装");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("claude.exe"), b"launcher").unwrap();
+        assert_eq!(squirrel_app(&root), None, "只有启动器不算");
+        for dir in ["app-6.9.0", "app-6.28899.6", "app-6.28899.10", "app-6.30000.0", "app-beta", "packages"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        // app-6.30000.0 没有 claude.exe（更新到一半），跳过。
+        for dir in ["app-6.9.0", "app-6.28899.6", "app-6.28899.10", "app-beta"] {
+            fs::write(root.join(dir).join("claude.exe"), b"app").unwrap();
+        }
+        // 按版本号逐段比较，不按字符串（6.28899.10 > 6.28899.6 > 6.9.0）。
+        assert_eq!(squirrel_app(&root), Some(root.join("app-6.28899.10").join("claude.exe")));
+    }
+
+    #[test]
+    fn msix_alias_discovery_includes_store_only_and_legacy_installs() {
+        let local = tempfile::tempdir().unwrap();
+        let root = local.path().join("Microsoft/WindowsApps");
+        let store = root.join("claude-desktop-msstore.exe");
+        let legacy = root.join("claude-desktop.exe");
+        let packaged = root.join("AnthropicPBC.Claude_fnn82j28hfe8t/claude-desktop-msstore.exe");
+        fs::create_dir_all(packaged.parent().unwrap()).unwrap();
+        fs::write(&store, b"").unwrap();
+        assert_eq!(claude_msix_aliases(local.path()).next(), Some(store.clone()));
+        fs::write(&legacy, b"").unwrap();
+        fs::write(&packaged, b"").unwrap();
+        let aliases = claude_msix_aliases(local.path()).collect::<Vec<_>>();
+        assert_eq!(aliases, [legacy, store, packaged]);
+        assert!(aliases.iter().all(|path| is_claude_msix_path(path)));
+        assert!(!is_claude_msix_path(&root.join("Other/claude-desktop-msstore.exe")));
+        assert!(!is_claude_msix_path(&local.path().join("claude-desktop-msstore.exe")));
     }
 
     #[test]

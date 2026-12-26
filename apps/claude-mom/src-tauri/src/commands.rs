@@ -152,10 +152,10 @@ pub async fn claude_local_status() -> CommandResult<Value> {
 }
 
 #[tauri::command]
-pub async fn claude_local_action(action: String) -> CommandResult<Value> {
+pub async fn claude_local_action(app: tauri::AppHandle, action: String) -> CommandResult<Value> {
     #[cfg(target_os = "windows")]
     if action == "launch"
-        && let Err(error) = crate::desktop_update::prepare_launch().await
+        && let Err(error) = crate::desktop_update::prepare_launch(&|p| report_progress(&app, p)).await
     {
         return failed(&format!("{error:#}"), json!({}));
     }
@@ -169,23 +169,37 @@ pub async fn claude_local_action(action: String) -> CommandResult<Value> {
     }
 }
 
+fn report_progress(app: &tauri::AppHandle, progress: crate::download::Progress) {
+    use tauri::Emitter;
+    let _ = app.emit("yclaude-package-progress", progress);
+}
+
+// Open only this application's log directory. The webview cannot supply a path.
 #[tauri::command]
-pub fn open_desktop_download(platform: String) -> Result<(), String> {
-    let open = || -> anyhow::Result<()> {
-        let url = crate::desktop_packages::download_url(&platform)?;
-        #[cfg(target_os = "windows")]
-        claude_local::winproc::open_in_default_browser(url.as_str())?;
-        #[cfg(target_os = "macos")]
-        anyhow::ensure!(
-            std::process::Command::new("/usr/bin/open").arg(url.as_str()).status()?.success(),
-            "无法打开系统默认浏览器"
-        );
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        anyhow::bail!("当前系统不支持此下载入口：{url}");
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        Ok(())
-    };
-    open().map_err(|error| format!("{error:#}"))
+pub fn claude_mom_open_log_folder() -> Result<(), String> {
+    let state = crate::host::state_dir();
+    let logs = state.join("claude-local");
+    let dir = if logs.is_dir() { logs } else { state };
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Err("尚未生成日志目录".into());
+    }
+    #[cfg(target_os = "windows")]
+    let opener = "explorer.exe";
+    #[cfg(target_os = "macos")]
+    let opener = "/usr/bin/open";
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let opener = "xdg-open";
+    std::process::Command::new(opener)
+        .arg(&dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("无法打开日志目录 {}，{error}", dir.display()))
+}
+
+#[tauri::command]
+pub async fn open_desktop_download(app: tauri::AppHandle, platform: String) -> Result<String, String> {
+    crate::desktop_packages::save_installer(&platform, &|p| report_progress(&app, p))
+        .await.map_err(|error| format!("{error:#}"))
 }
 
 // ── 本地听写模型 ─────────────────────────────────────────────────────────

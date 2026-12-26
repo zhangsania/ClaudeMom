@@ -98,6 +98,18 @@ impl Host for ClaudeMomHost {
 
     fn configure_desktop_launch(&self, command: &mut Command) {
         command.env("DISABLE_AUTOUPDATER", "1");
+        #[cfg(windows)]
+        command.env_remove("CLAUDE_USER_DATA_DIR");
+    }
+
+    #[cfg(windows)]
+    fn verify_desktop_launch(&self, source: &std::path::Path) -> Result<()> {
+        crate::desktop_update::verify_launch(source)
+    }
+
+    #[cfg(windows)]
+    fn desktop_code_pin(&self) -> Option<(&'static str, &'static str)> {
+        Some(crate::desktop_update::code_pin())
     }
 
     #[cfg(target_os = "windows")]

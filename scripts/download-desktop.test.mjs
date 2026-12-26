@@ -15,6 +15,21 @@ test("pins the requested Desktop version and platform without falling back", () 
   assert.throws(() => desktopRelease("5.11492.5", "darwin-x64"), /No pinned/);
 });
 
+test("Desktop 19.39161.7 selects matching archives and pins Code 2.1.354 on Windows", () => {
+  const version = "19.39161.7";
+  const win = desktopRelease(version, "win32-x64");
+  const mac = desktopRelease(version, "darwin-arm64");
+  const build = "8886f361d995f1da5d3c7526d77094a0002371a4";
+  assert.equal(win.url.pathname, `/releases/win32/x64/${version}/Claude-${build}.msix`);
+  assert.equal(mac.url.pathname, `/releases/darwin/universal/${version}/Claude-${build}.zip`);
+  assert.equal(win.code.version, "2.1.354");
+  assert.equal(win.code.sdk, "0.3.354");
+  assert.equal(win.code.sha256, "3c0bcad9fa80dc5c31343815bd265e524e1b0e1287d127e1da342611ee663047");
+  assert.equal(win.code.payloadSha256, "93abcc68fac0d2ae8fd38ad83a4e87318b899e441faf9ab1403632f380bd874f");
+  assert.equal(desktopRelease("19.39161.4", "win32-x64").code.version, "2.1.353");
+  assert.throws(() => desktopRelease(version, "win32-arm64"), /No pinned/);
+});
+
 test("only publishes verified bytes and never overwrites an existing file", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "desktop-download-test-"));
   const bytes = Buffer.from("synthetic package");
