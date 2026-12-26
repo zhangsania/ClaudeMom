@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 mod tests;
 
 const ATTEMPTS: u8 = 3;
-const CONNECTIONS: usize = 20;
+const CONNECTIONS: usize = 50;
 const PART: usize = 1024 * 1024;
 const REFRESH: Duration = Duration::from_millis(250);
 

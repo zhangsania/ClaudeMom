@@ -41,7 +41,7 @@ async fn serve(socket: TcpStream, data: Arc<Vec<u8>>, requests: Requests, mode: 
     ).as_bytes()).await?;
     if mode == Mode::WrongRange { return Ok(()); }
     if mode == Mode::Interrupt {
-        // No response completes until all 20 requests are in flight.
+        // No response completes until the full set of requests is in flight.
         while requests.lock().unwrap().len() < CONNECTIONS {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -103,7 +103,8 @@ async fn fixture(mode: Mode) -> (Vec<Option<(usize, usize)>>, Vec<Progress>) {
 }
 
 #[tokio::test]
-async fn twenty_parallel_requests_resume_only_the_missing_suffix() {
+async fn fifty_parallel_requests_resume_only_the_missing_suffix() {
+    assert_eq!(CONNECTIONS, 50);
     let (mut calls, events) = fixture(Mode::Interrupt).await;
     let size = PART * (CONNECTIONS + 1) + 117;
     let mut expected: Vec<_> = (0..size).step_by(PART)
