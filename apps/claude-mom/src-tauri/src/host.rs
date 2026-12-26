@@ -102,12 +102,17 @@ impl Host for ClaudeMomHost {
         command.env_remove("CLAUDE_USER_DATA_DIR");
     }
 
-    #[cfg(windows)]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn managed_desktop_app(&self) -> Option<PathBuf> {
+        crate::desktop_update::managed_app().ok()
+    }
+
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
     fn verify_desktop_launch(&self, source: &std::path::Path) -> Result<()> {
         crate::desktop_update::verify_launch(source)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
     fn desktop_code_pin(&self) -> Option<(&'static str, &'static str)> {
         Some(crate::desktop_update::code_pin())
     }

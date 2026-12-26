@@ -27,6 +27,8 @@ pub use host::{Host, Upstream, install_host};
 pub use settings::ClaudeLocalSettings;
 #[cfg(target_os = "windows")]
 pub use backend::windows_desktop_installation_for_update;
+#[cfg(any(windows, target_os = "macos"))]
+pub use backend::ensure_desktop_stopped;
 
 /// Windows 上启动子进程不弹控制台窗口。
 #[cfg(windows)]

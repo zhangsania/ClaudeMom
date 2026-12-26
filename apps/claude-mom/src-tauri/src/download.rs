@@ -42,8 +42,19 @@ impl Package {
         let builder = Client::builder().redirect(Policy::none())
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(900));
+        #[cfg(not(test))]
+        let builder = {
+            ensure!(
+                self.url.as_str().starts_with(&format!("{}/", crate::desktop_packages::DOWNLOAD_ORIGIN)),
+                "下载地址不在允许的镜像目录中"
+            );
+            let ca = reqwest::Certificate::from_pem(include_bytes!(
+                "../../../../crates/claude-local/runtime/mirror-ca.pem"
+            ))?;
+            builder.https_only(true).tls_built_in_root_certs(false).add_root_certificate(ca)
+        };
         #[cfg(test)]
-        let builder = builder.no_proxy().timeout(Duration::from_secs(5));
+        let builder = builder.no_proxy().timeout(Duration::from_secs(if self.bytes > 1024 * 1024 { 180 } else { 5 }));
         let client = builder.build()?;
         let mut file = tokio::fs::File::from_std(output);
         for attempt in 1..=ATTEMPTS {

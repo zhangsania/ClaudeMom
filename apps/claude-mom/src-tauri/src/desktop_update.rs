@@ -61,20 +61,35 @@ fn same_release(installed: &str, target: &str) -> bool {
         .is_some_and(|(installed, target)| installed == target)
 }
 
-pub(crate) async fn prepare_launch(report: Report<'_>) -> Result<()> {
+pub(crate) async fn prepare_installation(report: Report<'_>) -> Result<()> {
     static UPDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _update = UPDATE_LOCK.try_lock().context("正在准备 Claude Desktop，请稍候")?;
+    prepare_packages(
+        report,
+        desktop_packages::desktop_package("win32-x64")?,
+        desktop_code::package()?,
+        claude_local::windows_desktop_installation_for_update,
+    ).await
+}
+
+type Installation = (PathBuf, String);
+
+async fn prepare_packages(
+    report: Report<'_>,
+    package: crate::download::Package,
+    code_package: crate::download::Package,
+    detect: impl Fn() -> Result<Option<Installation>> + Copy + Send + 'static,
+) -> Result<()> {
     let release = pinned_release().context("缺少适用于本机的 Desktop 和 Code 固定版本")?;
-    let package = desktop_packages::desktop_package("win32-x64")?;
     package.stage(report, "check");
     let local = local_root()?;
-    let (source, installed) = tauri::async_runtime::spawn_blocking(
-        claude_local::windows_desktop_installation_for_update,
-    ).await??.context("未找到 Claude Desktop，请先安装固定版本")?;
-    let dest = installation_target(&local, &source, &installed, release.pin)?;
+    let initial = tauri::async_runtime::spawn_blocking(detect).await??;
+    let dest = target_for_installation(&local, initial.as_ref(), release.pin)?;
     let needs_repair = {
         let exe = dest.join("Claude.exe");
-        !same_release(&installed, release.pin.version) || source != exe ||
+        !initial.as_ref().is_some_and(|(source, version)| {
+            *source == exe && same_release(version, release.pin.version)
+        }) ||
             !tauri::async_runtime::spawn_blocking(move || release.pin.matches(&exe)).await?
     };
     let archive = if needs_repair {
@@ -83,22 +98,21 @@ pub(crate) async fn prepare_launch(report: Report<'_>) -> Result<()> {
         None
     };
     // Validate both packages before replacing any files in the active installation.
-    let code = desktop_code::prepare(report).await?;
+    let code = desktop_code::prepare(report, code_package).await?;
     if let Some(archive) = archive {
         package.stage(report, "install");
         let target = dest.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            let current = claude_local::windows_desktop_installation_for_update()?;
-            ensure!(current.as_ref().is_some_and(|(path, version)| path == &source && version == &installed),
-                "Claude 安装或版本已变化，请重试");
-            ensure!(installation_target(&local, &source, &installed, release.pin)? == target,
+            let current = detect()?;
+            ensure!(current == initial, "Claude 安装或版本已变化，请重试");
+            ensure!(target_for_installation(&local, current.as_ref(), release.pin)? == target,
                 "Claude 安装路径已变化");
             overwrite_installation(archive, &target, release.pin)
         }).await??;
     }
     package.stage(report, "check");
     let verify_desktop = move || -> Result<()> {
-        let current = claude_local::windows_desktop_installation_for_update()?;
+        let current = detect()?;
         ensure!(current.as_ref().is_some_and(|(path, version)| {
             path == &dest.join("Claude.exe") && same_release(version, release.pin.version)
                 && release.pin.matches(path)
@@ -112,7 +126,7 @@ pub(crate) async fn prepare_launch(report: Report<'_>) -> Result<()> {
         }
         Ok::<(), anyhow::Error>(())
     }).await??;
-    package.stage(report, "launch");
+    package.stage(report, "ready");
     Ok(())
 }
 
@@ -121,13 +135,24 @@ fn local_root() -> Result<PathBuf> {
         .filter(|path| path.is_absolute()).context("无法定位 Windows 当前用户的安装目录")
 }
 
+fn target_for_installation(local: &Path, current: Option<&Installation>, pin: WindowsDesktopPin<'_>) -> Result<PathBuf> {
+    match current {
+        Some((source, version)) => installation_target(local, source, version, pin),
+        None => managed_install_dir(local, pin),
+    }
+}
+
 fn installation_target(local: &Path, source: &Path, installed: &str, pin: WindowsDesktopPin<'_>) -> Result<PathBuf> {
     if (needs_update(installed, pin.version) || same_release(installed, pin.version))
         && let Some(dest) = standalone_install_dir(local, source)?
     {
         return Ok(dest);
     }
-    // Keep Store and newer standalone installations intact. The resolver prefers this copy.
+    managed_install_dir(local, pin)
+}
+
+// A clean machine, Store installation or newer Desktop uses the same per-user copy.
+fn managed_install_dir(local: &Path, pin: WindowsDesktopPin<'_>) -> Result<PathBuf> {
     let managed = claude_local::desktop::windows_pinned_install_dir(local, pin.version);
     let mut dir = local.to_path_buf();
     for part in managed.strip_prefix(local)?.components() {
@@ -172,6 +197,8 @@ fn standalone_install_dir(local: &Path, source: &Path) -> Result<Option<PathBuf>
 
 
 fn overwrite_installation(reader: impl io::Read + io::Seek, destination: &Path, pin: WindowsDesktopPin<'_>) -> Result<()> {
+    // Keep the extended Windows path prefix for deep package members and atomic renames.
+    let destination = fs::canonicalize(destination)?;
     let mut zip = zip::ZipArchive::new(reader)?;
     let mut total = 0_u64;
     let mut paths = HashSet::new();
@@ -222,7 +249,7 @@ fn overwrite_installation(reader: impl io::Read + io::Seek, destination: &Path, 
     files.push(executable.context("官方安装包缺少 Claude.exe")?);
 
     for (index, relative) in files {
-        let target = installation_file(destination, &relative)?;
+        let target = installation_file(&destination, &relative)?;
         let parent = target.parent().context("官方安装包含有无效路径")?;
         let mut output = tempfile::NamedTempFile::new_in(parent)?;
         let mut entry = zip.by_index(index)?;
@@ -290,6 +317,30 @@ mod tests {
             writer.write_all(bytes).unwrap();
         }
         writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn first_install_uses_private_directory_and_can_resume() {
+        let root = tempfile::tempdir().unwrap();
+        let (exe, asar) = (sha256(EXE), sha256(ASAR));
+        let pin = fixture_pin(&exe, &asar);
+        let target = target_for_installation(root.path(), None, pin).unwrap();
+        assert_eq!(target, claude_local::desktop::windows_pinned_install_dir(root.path(), DESKTOP_VERSION));
+        assert!(overwrite_installation(Cursor::new(b"partial"), &target, pin).is_err());
+        assert!(!target.join("Claude.exe").exists());
+        overwrite_installation(Cursor::new(fixture_package()), &target, pin).unwrap();
+        let current = (target.join("Claude.exe"), DESKTOP_VERSION.to_string());
+        assert!(pin.matches(&current.0));
+        assert_eq!(target_for_installation(root.path(), Some(&current), pin).unwrap(), target);
+        assert!(!root.path().join("Programs/Claude").exists());
+    }
+
+    #[test]
+    fn first_install_refuses_a_non_directory_target() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("Programs"), b"untouched").unwrap();
+        assert!(target_for_installation(root.path(), None, fixture_pin("", "")).is_err());
+        assert_eq!(fs::read(root.path().join("Programs")).unwrap(), b"untouched");
     }
 
     #[test]
@@ -385,6 +436,7 @@ mod tests {
     async fn package_download_rejects_altered_bytes_and_redirects() {
         let url = desktop_packages::download_url("win32-x64").unwrap();
         assert_eq!(url.host_str(), Some("download.yueziyue.uk"));
+        assert_eq!(url.port(), Some(8443));
         assert_eq!(url.path(), "/yclaude/desktop/19.39161.7/windows-x64.msix");
         assert!(url.path().ends_with(".msix"));
 
@@ -434,6 +486,65 @@ mod tests {
                 assert!(!events.iter().any(|p| p.bytes == p.total));
             }
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated, empty APPDATA and LOCALAPPDATA plus both offline archives"]
+    async fn first_launch_installs_both_packages_then_reuses_them() {
+        let root = PathBuf::from(std::env::var_os("YCLAUDE_TEST_ROOT").unwrap());
+        let local = local_root().unwrap();
+        let roaming = PathBuf::from(std::env::var_os("APPDATA").unwrap());
+        assert_eq!(local, root.join("Local"));
+        assert_eq!(roaming, root.join("Roaming"));
+        for dir in [&local, &roaming] {
+            assert!(fs::read_dir(dir).unwrap().next().is_none());
+            assert_eq!(dir.canonicalize().unwrap().parent(), Some(root.canonicalize().unwrap().as_path()));
+        }
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let packages = || {
+            let mut desktop = desktop_packages::desktop_package("win32-x64").unwrap();
+            let mut code = desktop_code::package().unwrap();
+            for package in [&mut desktop, &mut code] {
+                package.url = Url::parse(&format!("http://{address}{}", package.url.path())).unwrap();
+            }
+            (desktop, code)
+        };
+        let worker = std::thread::spawn(move || {
+            for (path, variable) in [
+                ("/yclaude/desktop/19.39161.7/windows-x64.msix", "CLAUDEMOM_OFFLINE_PACKAGE"),
+                ("/yclaude/code/2.1.354/windows-x64.exe.zst", "CLAUDEMOM_OFFLINE_CODE"),
+            ] {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut line = String::new();
+                io::BufRead::read_line(&mut io::BufReader::new(&stream), &mut line).unwrap();
+                assert_eq!(line.trim(), format!("GET {path} HTTP/1.1"));
+                let mut file = File::open(std::env::var_os(variable).unwrap()).unwrap();
+                let bytes = file.metadata().unwrap().len();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {bytes}\r\nConnection: close\r\n\r\n").unwrap();
+                assert_eq!(io::copy(&mut file, &mut stream).unwrap(), bytes);
+            }
+        });
+        // Simulate OS discovery only. Use the real installers and verify the resulting files.
+        let detect = || -> Result<Option<Installation>> {
+            let exe = claude_local::desktop::windows_pinned_install_dir(&local_root()?, DESKTOP_VERSION)
+                .join("Claude.exe");
+            Ok(exe.is_file().then(|| (exe, DESKTOP_VERSION.into())))
+        };
+        assert!(detect().unwrap().is_none());
+        for first in [true, false] {
+            let events = Mutex::new(Vec::new());
+            let (desktop, code) = packages();
+            prepare_packages(&|p| events.lock().unwrap().push(p), desktop, code, detect).await.unwrap();
+            let events = events.into_inner().unwrap();
+            for component in ["Desktop", "Code"] {
+                assert_eq!(events.iter().any(|p| p.component == component && p.phase == "install"), first);
+                assert_eq!(events.iter().any(|p| p.component == component && p.phase == "download" && p.bytes == p.total), first);
+            }
+            assert_eq!(events.last().unwrap().phase, "ready");
+            verify_launch(&detect().unwrap().unwrap().0).unwrap();
+        }
+        worker.join().unwrap();
     }
 
     #[test]

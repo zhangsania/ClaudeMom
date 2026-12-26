@@ -83,6 +83,11 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../runtime/official-assets.mjs"),
     ),
     (
+        "desktop-mirror.mjs",
+        include_bytes!("../runtime/desktop-mirror.mjs"),
+    ),
+    ("mirror-ca.pem", include_bytes!("../runtime/mirror-ca.pem")),
+    (
         "conversation-service.mjs",
         include_bytes!("../runtime/conversation-service.mjs"),
     ),
@@ -136,6 +141,7 @@ const ASSETS: &[(&str, &[u8])] = &[
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeLocalStatus {
     pub supported: bool,
+    pub can_install_desktop: bool,
     pub source_app: String,
     pub version: String,
     pub claude_running: bool,
@@ -229,6 +235,10 @@ fn windows_source_app(refresh: bool) -> PathBuf {
 
 #[cfg(not(target_os = "windows"))]
 fn source_app() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(app) = host().managed_desktop_app().filter(|path| path.is_dir()) {
+        return app;
+    }
     let system = PathBuf::from("/Applications/Claude.app");
     if system.is_dir() {
         system
@@ -1239,13 +1249,19 @@ fn version(source: &Path) -> String {
     resolved
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+pub fn ensure_desktop_stopped() -> Result<()> {
+    ensure!(claude_processes()?.is_empty(), "请先完全退出 Claude 再安装或启动");
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 pub fn windows_desktop_installation_for_update() -> Result<Option<(PathBuf, String)>> {
     let source = windows_source_app(true);
+    ensure_desktop_stopped()?;
     if !source_supported(&source) {
         return Ok(None);
     }
-    ensure!(claude_processes()?.is_empty(), "请先完全退出 Claude 再启动");
     let installed_version = version(&source);
     Ok(Some((source, installed_version)))
 }
@@ -1860,6 +1876,12 @@ pub fn status() -> Result<ClaudeLocalStatus> {
     };
     Ok(ClaudeLocalStatus {
         supported: source_supported(&source),
+        #[cfg(windows)]
+        can_install_desktop: host().windows_desktop_pin().is_some(),
+        #[cfg(target_os = "macos")]
+        can_install_desktop: host().managed_desktop_app().is_some(),
+        #[cfg(not(any(windows, target_os = "macos")))]
+        can_install_desktop: false,
         version: version(&source),
         source_app: source.to_string_lossy().into_owned(),
         claude_running,
@@ -1996,10 +2018,7 @@ fn start_backend(
     let _ = writeln!(&log, "claude-local: starting proxy (timeout {}s)", START_TIMEOUT.as_secs());
     let mut command = hidden_command(node);
     command.env_remove("CLAUDE_LOCAL_CODE_PIN");
-    #[cfg(windows)]
     let code_pin = host().desktop_code_pin();
-    #[cfg(not(windows))]
-    let code_pin: Option<(&str, &str)> = None;
     if let Some((version, checksum)) = code_pin {
         command.env("CLAUDE_LOCAL_CODE_PIN", json!({ "version": version, "checksum": checksum }).to_string());
     }
@@ -2379,7 +2398,7 @@ fn launch_original(
         }
         host().configure_desktop_launch(&mut command);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     host().verify_desktop_launch(source)?;
     spawn_detached(&mut command, source, "无法启动原版 Claude Desktop")?;
     Ok(())

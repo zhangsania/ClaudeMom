@@ -64,6 +64,7 @@ export type ClaudeConfig = {
 
 export type ClaudeStatus = {
   supported: boolean;
+  canInstallDesktop?: boolean;
   sourceApp: string;
   version: string;
   claudeRunning: boolean;
@@ -124,6 +125,7 @@ export function claudeState(status: ClaudeStatus | null, busy: string | null): {
   if (busy === "launch") return { text: "正在启动…", tone: "busy" };
   if (busy === "stop") return { text: "正在停止…", tone: "busy" };
   if (!status) return { text: "正在检测 Claude…", tone: "busy" };
+  if (!status.supported && status.canInstallDesktop) return { text: "首次启动将自动安装", tone: "off" };
   if (!status.supported) return { text: "没有找到 Claude Desktop", tone: "warn" };
   if (status.connected) return { text: "已连接", tone: "ok" };
   if (status.claudeRunning && status.localProcess) return { text: "运行中", tone: "ok" };
@@ -134,7 +136,7 @@ export function claudeState(status: ClaudeStatus | null, busy: string | null): {
 
 /** 启动前还差什么：按顺序列出，界面逐条给按钮。 */
 export function setupSteps(status: ClaudeStatus | null, active: UpstreamProfile | null): Array<{ id: "upstream" | "node" | "trust"; text: string }> {
-  if (!status || !status.supported) return [];
+  if (!status || !(status.supported || status.canInstallDesktop)) return [];
   const steps: Array<{ id: "upstream" | "node" | "trust"; text: string }> = [];
   if (!active) steps.push({ id: "upstream", text: "尚未导入分组" });
   else if (profileProblem(active)) steps.push({ id: "upstream", text: `当前分组：${profileProblem(active)}` });
@@ -142,6 +144,11 @@ export function setupSteps(status: ClaudeStatus | null, active: UpstreamProfile 
   // 第三方模式下 Claude 不经代理，不需要信任本地证书。
   if (!status.caTrusted && !status.config.threePMode) steps.push({ id: "trust", text: "首次使用需要信任本地证书" });
   return steps;
+}
+
+export function canLaunchClaude(status: ClaudeStatus | null, active: UpstreamProfile | null): boolean {
+  return Boolean(status && (status.supported || status.canInstallDesktop) &&
+    !status.claudeRunning && setupSteps(status, active).length === 0);
 }
 
 export const WINDOW_PRESETS: Array<{ value: number | null; label: string }> = [

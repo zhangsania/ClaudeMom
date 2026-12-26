@@ -3,7 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { Box, Check, ChevronRight, CircleAlert, Download, Eye, EyeOff, Folder, FolderOpen, KeyRound, Laptop, Link2, Loader2, Monitor, Play, Plus, RefreshCw, ShieldCheck, SlidersHorizontal, Square, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { GATEWAY_URL, SOURCE_LABELS, WINDOW_PRESETS, claudeState, formatWindow, isOk, modelLabel, normalizeModels, profileProblem, setupSteps, type ClaudeStatus, type CommandResult, type UpstreamBook, type UpstreamModel, type UpstreamProfile } from "./model";
+import { GATEWAY_URL, SOURCE_LABELS, WINDOW_PRESETS, canLaunchClaude, claudeState, formatWindow, isOk, modelLabel, normalizeModels, profileProblem, setupSteps, type ClaudeStatus, type CommandResult, type UpstreamBook, type UpstreamModel, type UpstreamProfile } from "./model";
 import { checkForUpdate, currentVersion, installUpdate, type UpdateState } from "./updates";
 import desktopReleases from "../../../scripts/desktop-releases.json";
 
@@ -12,12 +12,12 @@ const desktopVersion = "19.39161.7";
 const codeVersion = desktopReleases[desktopVersion]["win32-x64"].code.version;
 
 type Notice = { text: string; tone: "ok" | "error" } | null;
-type ClaudeAction = "launch" | "stop" | "trust";
+type ClaudeAction = "launch" | "install" | "stop" | "trust";
 type DesktopDownload = "win32-x64" | "darwin-arm64";
 type PackageProgress = {
   component: "Desktop" | "Code";
   version: string;
-  phase: "check" | "download" | "retry" | "install" | "launch";
+  phase: "check" | "download" | "retry" | "install" | "ready";
   attempt: number;
   bytes: number;
   total: number;
@@ -28,7 +28,7 @@ function PackageStatus({ progress }: { progress: PackageProgress }) {
   const percent = phase === "download" && total > 0 ? Math.floor(bytes * 100 / total) : undefined;
   const label = {
     check: "正在校验", download: attempt > 1 ? `重新下载（第 ${attempt} 次）` : "正在下载",
-    retry: "下载失败，准备重试", install: "正在安装并校验", launch: "正在启动",
+    retry: "下载失败，准备重试", install: "正在安装并校验", ready: "安装就绪",
   }[phase];
   const mib = (n: number) => (n / 1048576).toFixed(1);
   return (
@@ -226,7 +226,7 @@ export function ClaudeMomApp() {
     let unlisten: UnlistenFn | undefined;
     let finished = false;
     try {
-      if (label === "launch" || label === "download") {
+      if (label === "launch" || label === "install" || label === "download") {
         setNotice(null);
         unlisten = await listen<PackageProgress>("yclaude-package-progress", ({ payload }) => {
           if (!finished) setProgress(payload);
@@ -338,7 +338,7 @@ export function ClaudeMomApp() {
   const setup = setupSteps(status, active);
   const steps = setup.filter((step) => step.id !== "upstream" || draft !== null);
   const showWarning = status?.warning && !setup.length;
-  const canLaunch = Boolean(status?.supported && status.nodeAvailable && (status.caTrusted || status.config.threePMode) && active && !profileProblem(active));
+  const canLaunch = canLaunchClaude(status, active);
   const showStop = Boolean(status?.running || status?.localProcess);
 
   return (
@@ -415,17 +415,28 @@ export function ClaudeMomApp() {
               </button>
             )}
           </div>
-          <div className="cm-desktop-downloads" role="group" aria-label={`Claude Desktop ${desktopVersion} 下载`}>
+          <div className="cm-desktop-downloads" role="group" aria-label={`Claude Desktop ${desktopVersion} 安装`}>
             <div className="cm-download-title">
               <strong>Claude Desktop {desktopVersion}</strong>
               <span>Claude Code {codeVersion}</span>
             </div>
-            <button className="cm-link" disabled={busy !== null || update.phase === "downloading"} onClick={() => void openDesktopDownload("win32-x64")} title="下载 Windows x64 官方安装包（.msix）" type="button">
-              <Monitor aria-hidden="true" />Windows x64<Download aria-hidden="true" />
-            </button>
-            <button className="cm-link" disabled={busy !== null || update.phase === "downloading"} onClick={() => void openDesktopDownload("darwin-arm64")} title="下载 Mac Apple Silicon 官方独立包（.zip）" type="button">
-              <Laptop aria-hidden="true" />Mac Apple Silicon<Download aria-hidden="true" />
-            </button>
+            {status?.canInstallDesktop ? (
+              <button className="cm-link" disabled={busy !== null || update.phase === "downloading" || status.claudeRunning}
+                onClick={() => void claudeAction("install")}
+                title={status.claudeRunning ? "先完全退出 Claude 再安装" : "安装或修复当前设备的固定版本，完成后不启动"} type="button">
+                {busy === "install" ? <Loader2 className="cm-spin" aria-hidden="true" /> : <Box aria-hidden="true" />}
+                <span>{busy === "install" ? "正在准备安装…" : "安装 Desktop 和 Code"}</span>
+              </button>
+            ) : (
+              <>
+                <button className="cm-link" disabled={!status || busy !== null || update.phase === "downloading"} onClick={() => void openDesktopDownload("win32-x64")} type="button">
+                  <Monitor aria-hidden="true" />下载 Windows x64<Download aria-hidden="true" />
+                </button>
+                <button className="cm-link" disabled={!status || busy !== null || update.phase === "downloading"} onClick={() => void openDesktopDownload("darwin-arm64")} type="button">
+                  <Laptop aria-hidden="true" />下载 Mac Apple Silicon<Download aria-hidden="true" />
+                </button>
+              </>
+            )}
           </div>
         </footer>
       </aside>
@@ -436,7 +447,9 @@ export function ClaudeMomApp() {
           <div className="cm-toolbar-text" data-tauri-drag-region>
             <strong>{state.text}</strong>
             <span>
-              {!status?.supported && status ? "需要先安装官方 Claude Desktop" : active ? `${active.name} · ${active.model ? modelLabel(active, active.model) : "未选模型"}` : "Claude Desktop"}
+              {status && !status.supported
+                ? status.canInstallDesktop ? `Desktop ${desktopVersion} · Code ${codeVersion}` : "需要先安装官方 Claude Desktop"
+                : active ? `${active.name} · ${active.model ? modelLabel(active, active.model) : "未选模型"}` : "Claude Desktop"}
             </span>
           </div>
           <div className="cm-toolbar-actions">
@@ -457,7 +470,7 @@ export function ClaudeMomApp() {
             {showStop ? (
               <button className="cm-btn" disabled={busy !== null} onClick={() => void claudeAction("stop")} type="button"><Square />停止</button>
             ) : null}
-            <button className="cm-btn cm-btn-primary" disabled={busy !== null || update.phase === "downloading" || !canLaunch || Boolean(status?.claudeRunning)} onClick={() => void claudeAction("launch")} title={status?.claudeRunning ? "先完全退出 Claude 再启动" : undefined} type="button">
+            <button className="cm-btn cm-btn-primary" disabled={busy !== null || update.phase === "downloading" || !canLaunch} onClick={() => void claudeAction("launch")} title={status?.claudeRunning ? "先完全退出 Claude 再启动" : undefined} type="button">
               {busy === "launch" ? <Loader2 className="cm-spin" /> : <Play fill="currentColor" />}启动 Claude
             </button>
           </div>

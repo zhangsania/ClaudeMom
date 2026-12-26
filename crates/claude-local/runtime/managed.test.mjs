@@ -91,7 +91,7 @@ async function request(instance, pathname, { host, body, type = "application/jso
           resolve({
             status: res.statusCode, bytes,
             headers: res.headers,
-            json: String(res.headers["content-type"]).includes("json") ? JSON.parse(bytes.toString("utf8")) : null,
+            json: method !== "HEAD" && String(res.headers["content-type"]).includes("json") ? JSON.parse(bytes.toString("utf8")) : null,
           });
         });
       });
@@ -178,7 +178,7 @@ before(async () => {
     "audio/tone.mp3": Buffer.from([0x49, 0x44, 0x33]),
   });
   fs.mkdirSync(path.join(root, "runtime", "scripts"), { recursive: true });
-  for (const file of ["proxy.mjs", "native-title.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "official-assets.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "attachments.mjs", "artifacts.mjs", "scripts/patch-dictation-start.mjs"]) {
+  for (const file of ["proxy.mjs", "native-title.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "official-assets.mjs", "desktop-mirror.mjs", "mirror-ca.pem", "plugins.mjs", "connectors.mjs", "projects.mjs", "attachments.mjs", "artifacts.mjs", "scripts/patch-dictation-start.mjs"]) {
     fs.copyFileSync(path.join(here, file), path.join(root, "runtime", file));
   }
   fs.copyFileSync(
@@ -564,7 +564,7 @@ test("upstream fetches share a bounded, reused connection pool through the upstr
   upstreamProxy.listen(0, "127.0.0.1");
   await once(upstreamProxy, "listening");
   const instance = await start({
-    CLAUDE_LOCAL_RESTRICT_EGRESS: "1",
+    CLAUDE_LOCAL_RESTRICT_EGRESS: "0",
     CLAUDE_LOCAL_CACHE_DIR: path.join(root, "pool-cache"),
     CLAUDE_LOCAL_UPSTREAM_PROXY: `http://127.0.0.1:${upstreamProxy.address().port}`,
     NODE_EXTRA_CA_CERTS: path.join(here, "ca/ca.pem"),
@@ -582,23 +582,6 @@ test("upstream fetches share a bounded, reused connection pool through the upstr
     const opened = connects.length;
     for (let i = 0; i < 40; i++) assert.equal((await fetchAsset(`later-${i}`)).status, 200);
     assert.equal(connects.length, opened, "之后的请求复用已有连接，不再新开隧道");
-    if (process.platform === "win32") {
-      const before = fetched.length;
-      for (const path of ["/claude-code-releases/latest", "/claude-code-releases/2.1.353/win32-x64/claude.exe.zst", "/claude-code-releases/2.1.354/win32-x64/claude.exe.zst"]) {
-        const response = await request(instance, path, { host: "downloads.claude.ai" });
-        assert.equal(response.status, 403);
-      }
-      assert.equal(fetched.length, before);
-    }
-    const downloadPath = "/claude-ssh-releases/fixture/win32-x64/launcher.exe";
-    const downloaded = await request(instance, downloadPath, {
-      host: "downloads.claude.ai",
-      extraHeaders: { authorization: "Bearer synthetic", cookie: "session=fictional" },
-    });
-    assert.equal(downloaded.status, 200);
-    assert.equal(fetched.at(-1).pathname, downloadPath);
-    assert.equal(fetched.at(-1).headers.authorization, undefined);
-    assert.equal(fetched.at(-1).headers.cookie, undefined);
     // 同一条复用的连接上跑过几十个请求，不能每次都往 socket 上叠监听器（#16 看到过这个警告）。
     assert.equal(instance.output().includes("MaxListenersExceededWarning"), false, instance.output());
   } finally {
@@ -887,6 +870,72 @@ test("pass-through tunnels use the configured upstream proxy and abort when Clau
   }
 });
 
+test("restricted sessions use the bundled shell even when a recorded shell is installed", async () => {
+  const dir = path.join(root, "restricted-template");
+  fs.cpSync(path.join(root, "runtime"), dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "mock/.codex-plus-template"), "1");
+  fs.writeFileSync(path.join(dir, "mock/shell.html"), '<html data-build-id="recorded">' + "x".repeat(5000));
+  const instance = await start({ CLAUDE_LOCAL_RESTRICT_EGRESS: "1" }, dir);
+  try {
+    for (const route of ["/new", "/epitaxy"]) {
+      const result = await request(instance, route, { host: "claude.ai" });
+      assert.equal(result.status, 200);
+      assert.match(result.bytes.toString(), /data-build-id="fixture-build"/);
+    }
+    const script = await request(instance, "/assets/v1/main.js", { host: "claude.ai" });
+    assert.match(script.bytes.toString(), /localOfficialAsset/);
+  } finally {
+    await stop(instance);
+  }
+});
+
+test("restricted sessions resolve missing CDN assets by digest and fail closed", async () => {
+  const dir = path.join(root, "restricted-mirror");
+  const cache = path.join(root, "mirror-cache");
+  fs.cpSync(path.join(root, "runtime"), dir, { recursive: true });
+  const body = Buffer.from("export const fixture = 42;");
+  const pin = bytes => [crypto.createHash("sha256").update(bytes).digest("hex"), bytes.length];
+  const document = Buffer.from(JSON.stringify({
+    version: "19.39161.7", platform: "win32",
+    files: { "/assets/missing.js": pin(body), "/assets/broken.js": pin(Buffer.from("unavailable")) },
+  }));
+  // Only the fixture copy supplies transport and pins. The production proxy and cache run unchanged.
+  fs.renameSync(path.join(dir, "desktop-mirror.mjs"), path.join(dir, "mirror-implementation.mjs"));
+  fs.writeFileSync(path.join(dir, "desktop-mirror.mjs"), `
+    import fs from "node:fs";
+    import { createAssetMirror as create } from "./mirror-implementation.mjs";
+    export const createAssetMirror = options => create({
+      ...options, platform: "win32", pins: { win32: ${JSON.stringify(pin(document))} },
+      get: async name => {
+        fs.appendFileSync(new URL("./requests.log", import.meta.url), name + "\\n");
+        if (name === "win32.json") return Buffer.from("${document.toString("base64")}", "base64");
+        if (name === "objects/${pin(body)[0]}") return Buffer.from("${body.toString("base64")}", "base64");
+        throw new Error("fixture offline");
+      },
+    });
+  `);
+  const instance = await start({ CLAUDE_LOCAL_RESTRICT_EGRESS: "1", CLAUDE_LOCAL_CACHE_DIR: cache }, dir);
+  try {
+    const host = "assets-proxy.anthropic.com";
+    const url = "/claude-ai/v2/assets/missing.js?synthetic=ignored";
+    const result = await request(instance, url, { host });
+    assert.equal(result.status, 200);
+    assert.equal(result.headers["access-control-allow-origin"], "*");
+    assert.match(result.headers["content-type"], /javascript/);
+    assert.deepEqual(result.bytes, body);
+    const head = await request(instance, "/assets/missing.js", { host: "claude.ai", method: "HEAD" });
+    assert.equal(head.status, 200);
+    assert.equal(head.headers["content-length"], String(body.length));
+    assert.equal(head.bytes.length, 0);
+    assert.equal((await request(instance, "/claude-ai/v2/assets/unknown.js", { host })).status, 404);
+    assert.equal((await request(instance, "/claude-ai/v2/assets/broken.js", { host })).status, 502);
+    assert.deepEqual(fs.readFileSync(path.join(dir, "requests.log"), "utf8").trim().split("\n"),
+      ["win32.json", "objects/" + pin(body)[0], "objects/" + pin(Buffer.from("unavailable"))[0]]);
+  } finally {
+    await stop(instance);
+  }
+});
+
 test("ClaudeMom rejects third-party connections and unknown APIs before dialing an upstream", async () => {
   const connects = [];
   const relay = http.createServer();
@@ -919,6 +968,12 @@ test("ClaudeMom rejects third-party connections and unknown APIs before dialing 
       ["api.anthropic.com", "/v1/unknown.json", "GET"],
       ["auth.claude.com", "/api/unimplemented", "GET"],
       ["downloads.claude.ai", "/api/unimplemented.json", "GET"],
+      ["downloads.claude.ai", "/claude-code-releases/latest", "GET"],
+      ["downloads.claude.ai", "/claude-code-releases/2.1.354/win32-x64/claude.exe.zst", "GET"],
+      ["downloads.claude.ai", "/claude-ssh-releases/fixture/win32-x64/launcher.exe", "GET"],
+      ["downloads.claude.ai", "/model-catalog/v1/catalog.json", "GET"],
+      ["downloads.claude.ai", "/vms/linux/disk", "HEAD"],
+      ["assets.claude.ai", "/Fonts/fixture.woff2", "GET"],
       ["downloads.claude.ai", "/releases/win32/x64/AnthropicClaude-fixture-full.nupkg", "GET"],
       ["assets.claude.ai", "/api/unimplemented.woff2", "GET"],
       ["assets-proxy.anthropic.com", "/claude-ai/v2/api/unimplemented.js", "GET"],

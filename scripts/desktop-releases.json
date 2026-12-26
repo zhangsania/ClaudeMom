@@ -69,7 +69,13 @@
       "path": "/releases/darwin/universal/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.zip",
       "bytes": 441629485,
       "sha256": "5265b8b87b72ee58b4412ead3fb6dcd438b27dece71f0cb2b9d71ce5fe4a866f",
-      "appAsarSha256": "a4b0bf07bbcf2c43dd06b5aaf7d682577e1e7163a3ae9e41859fb78646cdfab8"
+      "appAsarSha256": "a4b0bf07bbcf2c43dd06b5aaf7d682577e1e7163a3ae9e41859fb78646cdfab8",
+      "code": {
+        "version": "2.1.354",
+        "sdk": "0.3.354",
+        "bytes": 120487424,
+        "sha256": "b8afcb8ba8716f0b7a743747088b3715735c8fbff08da877e0b441d30d606db7"
+      }
     }
   }
 }

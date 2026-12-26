@@ -1,10 +1,12 @@
 # Claude Desktop pin and message forwarding
 
-YClaude 0.1.30 pins Claude Desktop **19.39161.7**, Code **2.1.354** and
+YClaude 0.1.31 pins Claude Desktop **19.39161.7**, Code **2.1.354** and
 Agent SDK **0.3.354**. The Windows x64 MSIX and macOS Universal ZIP contain
 the same engine manifest commit, `953b9dcc1f3e9f855ae1ace54305cac95e733823`.
-The supported Mac target is Apple Silicon. The Desktop download buttons
-show both pinned versions. From a source checkout with Node.js 22 or newer:
+The supported Mac target is Apple Silicon. The sidebar shows both pinned
+versions above the install button. Maintainers can use the following source-only
+commands with Node.js 22 or newer. The acquisition script contacts the original
+package source and is separate from the managed app and Windows downloader.
 
 ```text
 node scripts/download-desktop.mjs --list
@@ -18,21 +20,49 @@ version, and does not install or run Claude Desktop. To add another version,
 verify its official package URL, size and SHA-256, then add an entry to
 `scripts/desktop-releases.json`.
 
-The in-app downloader expects these files below the configured download origin.
-Stage the verified files before distributing a build.
+The app and Windows download utility use `https://download.yueziyue.uk:8443/yclaude`.
+Stage these verified files under that origin before distributing a build.
 
 - `desktop/19.39161.7/windows-x64.msix`
 - `desktop/19.39161.7/macos-universal.zip`
 - `code/2.1.354/windows-x64.exe.zst`
 
-On Windows x64, launch requires an existing Desktop installation. YClaude
-checks the version, executable and `resources/app.asar` hashes and verifies the
+Run `python scripts/prepare-desktop-mirror.py <yclaude-root> 19.39161.7 --mac-code <path/to/claude.app.tar.zst>`
+on the staged packages. Use the signed Apple Silicon Code app archive. The
+mirror stores it at `static/19.39161.7/objects/<code.sha256>` using the digest
+in the darwin-arm64 release entry. The script checks each archive against the release manifest
+and extracts the permitted static files from ion-dist.asar. Compare the resulting
+manifest hashes and sizes with `crates/claude-local/runtime/desktop-mirror.mjs`.
+The mirror serves the two platform indexes and SHA-256 objects under
+`static/19.39161.7/`. Existing versions are verified in place.
+
+The Rust and Node download paths use a dedicated CA in `mirror-ca.pem`. The
+Windows download utility pins the leaf in `tools/YClaudeDownloads/Downloads.cs`.
+Plan client updates before replacing either pin. No system trust change is needed.
+Keep TCP 8443 reachable directly. The managed app rejects redirects, verifies
+asset sizes and hashes, and never falls back to an official host.
+
+On Windows x64 and Apple Silicon, **安装 Desktop 和 Code** installs or repairs
+both components without a profile, Node.js or launching Claude. **启动 Claude**
+performs the same checks before launch once the active profile, Node.js and
+local proxy certificate are ready. Verified installs are reused.
+
+On Windows x64, if Desktop is absent,
+YClaude installs it in `%LOCALAPPDATA%\Programs\ClaudeMom\Desktop-19.39161.7`
+and prepares Code in the current user's Desktop data directory before launch.
+YClaude checks the version, executable and `resources/app.asar` hashes and verifies the
 compressed and decoded Code package. An eligible older standalone installation
 is updated in place, replacing the executable last. An interrupted installation
 may require a retry. Store, newer or unrecognized installations are left in
 place and a separate managed copy is used. Verification failure stops launch.
-On macOS the ZIP is available for manual installation. Automatic repair and
-Code cache replacement apply to Windows x64 only.
+
+On Apple Silicon, YClaude stages Desktop under
+`~/Applications/YClaude/Desktop-19.39161.7/Claude.app` and Code under
+`~/Library/Application Support/Claude/claude-code/2.1.354/b8afcb8ba871/`.
+The installer checks the package digests, key files and macOS signatures
+before publishing each component. Existing personal and system Claude.app
+copies remain in place. Intel Macs retain the manual Desktop workflow.
+Mac distribution still requires the signed and notarized release job.
 
 Selected changes from BigPizzaV3/ClaudeMom at `389872096d3cdc3d7dedbe98aa63593788a0456f`
 cover Windows discovery, Node launchers and local artifact management. Managed
@@ -53,15 +83,20 @@ without a local estimate, including when the gateway returns an error.
 In full desktop mode, ClaudeMom denies third-party HTTPS tunnels and does
 not forward unhandled official web/API requests. The local gateway listener
 forwards only `POST /v1/messages` and `POST /v1/messages/count_tokens`.
-Existing local responses and selected public Claude UI assets and component
-downloads remain available. Third-party connectors, previews or other
+The restricted proxy loads the installed shell even when local API templates
+are present. It serves installed assets first, then verified cached objects
+and finally the pinned mirror. The installed shell is required at startup.
+Third-party connectors, previews or other
 features may fail where they use the local proxy. This policy does not
 restrict programs that connect independently of ClaudeMom.
 
 ClaudeMom sets `DISABLE_AUTOUPDATER=1` in the launch environment for the
 embedded Code client. For full desktop mode, its local proxy answers Desktop
 update feed requests with no update and blocks Desktop application packages.
-Official UI assets and Code, SSH and VM component downloads remain available.
+The restricted proxy blocks official CDN and component downloads, including
+SSH, VM images, fonts and model catalogs. Features that require an absent
+component may be unavailable. YClaude provisions the pinned Windows Code package
+through its dedicated downloader.
 Third-party gateway mode uses Desktop's launch configuration for its own updater.
 ClaudeMom does not write system update policies or require administrator access
 for these settings. They do not change Microsoft Store updates or ClaudeMom's

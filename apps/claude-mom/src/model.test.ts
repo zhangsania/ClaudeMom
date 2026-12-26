@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { claudeState, emptyProfile, formatWindow, normalizeModels, profileProblem, setupSteps, templateLabel, type ClaudeStatus } from "./model.ts";
+import { canLaunchClaude, claudeState, emptyProfile, formatWindow, normalizeModels, profileProblem, setupSteps, templateLabel, type ClaudeStatus } from "./model.ts";
 
 const status = (patch: Partial<ClaudeStatus> = {}): ClaudeStatus => ({
   supported: true, sourceApp: "", version: "1.0", claudeRunning: false, running: false, connected: false,
@@ -29,6 +29,20 @@ test("状态文案：已连接、运行中、外部打开、未启动", () => {
   assert.equal(claudeState(status(), null).text, "未启动");
   assert.equal(claudeState(status(), "launch").text, "正在启动…");
   assert.equal(claudeState(status({ supported: false }), null).text, "没有找到 Claude Desktop");
+});
+
+test("first launch offers automatic installation only on supported hosts with setup complete", () => {
+  const active = { ...emptyProfile(), apiKey: "sk-test-only", model: "m" };
+  const fresh = status({ supported: false, canInstallDesktop: true });
+  assert.equal(claudeState(fresh, null).text, "首次启动将自动安装");
+  assert.equal(canLaunchClaude(fresh, active), true);
+  assert.equal(canLaunchClaude({ ...fresh, canInstallDesktop: false }, active), false);
+  assert.equal(canLaunchClaude({ ...fresh, claudeRunning: true }, active), false);
+  assert.equal(canLaunchClaude({ ...fresh, nodeAvailable: false }, active), false);
+  assert.equal(canLaunchClaude({ ...fresh, caTrusted: false }, active), false);
+  assert.equal(canLaunchClaude(fresh, null), false);
+  assert.deepEqual(setupSteps({ ...fresh, caTrusted: false }, active).map(step => step.id), ["trust"]);
+  assert.equal(canLaunchClaude(status(), active), true);
 });
 
 test("启动前清单按顺序列出缺的步骤", () => {

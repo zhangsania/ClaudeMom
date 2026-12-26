@@ -49,12 +49,15 @@ impl Prepared {
     }
 }
 
-pub(super) async fn prepare(report: Report<'_>) -> Result<Option<Prepared>> {
+pub(super) fn package() -> Result<Package> {
     use crate::desktop_packages::DOWNLOAD_ORIGIN;
-    let package = Package {
+    Ok(Package {
         component: "Code", version: VERSION, url: Url::parse(&format!("{DOWNLOAD_ORIGIN}/code/{VERSION}/windows-x64.exe.zst"))?,
         bytes: ARCHIVE_BYTES, sha256: ARCHIVE_SHA,
-    };
+    })
+}
+
+pub(super) async fn prepare(report: Report<'_>, package: Package) -> Result<Option<Prepared>> {
     package.stage(report, "check");
     let (data, ready) = tauri::async_runtime::spawn_blocking(move || {
         let data = desktop_data()?;

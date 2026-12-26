@@ -1,0 +1,62 @@
+name: macOS installer check
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Apple Silicon offline install
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Stage pinned archives from the download mirror
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          version=$(sed -n 's/^pub(crate) const DESKTOP_VERSION: .* = "\([^"]*\)";/\1/p' apps/claude-mom/src-tauri/src/desktop_packages.rs)
+          sha=$(node -e 'console.log(require("./scripts/desktop-releases.json")[process.argv[1]]["darwin-arm64"].code.sha256)' "$version")
+          [[ "$sha" =~ ^[a-f0-9]{64}$ ]]
+          fetch() {
+            curl --fail --silent --show-error --proto '=https' --retry 2 --connect-timeout 20 --max-time 480 \
+              --cacert crates/claude-local/runtime/mirror-ca.pem \
+              "https://download.yueziyue.uk:8443/yclaude/$1" -o "$RUNNER_TEMP/$2"
+          }
+          fetch "desktop/$version/macos-universal.zip" desktop.zip
+          fetch "static/$version/objects/$sha" code.tar.zst
+
+      - name: Compile installer tests
+        shell: bash
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          npm ci --prefix apps/claude-mom
+          npm --prefix apps/claude-mom run vite:build
+          cargo test --locked --lib -p claude-mom --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/tests.jsonl"
+
+      - name: Check staging, rollback and code signatures without launching either client
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary=$(jq -r 'select(.target.name == "claude_mom_lib" and .profile.test and .executable != null) | .executable' "$RUNNER_TEMP/tests.jsonl")
+          test -x "$binary"
+          mkdir "$RUNNER_TEMP/fixture-home"
+          env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP/fixture-home" TMPDIR="$RUNNER_TEMP/" \
+            YCLAUDE_MAC_ZIP="$RUNNER_TEMP/desktop.zip" YCLAUDE_MAC_CODE="$RUNNER_TEMP/code.tar.zst" \
+            /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' \
+            "$binary" --include-ignored 'desktop_update::tests::' | tee "$RUNNER_TEMP/install.log"
+          grep -F 'desktop_update::tests::offline_macos_packages ... ok' "$RUNNER_TEMP/install.log"

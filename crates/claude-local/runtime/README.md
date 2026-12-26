@@ -1,5 +1,12 @@
 # claude-local：Claude Desktop 本地兼容后端（PoC）
 
+## YClaude 受限模式
+
+YClaude 0.1.31 的完整桌面模式设置 `CLAUDE_LOCAL_RESTRICT_EGRESS=1`。
+页面入口来自已安装的 Desktop 资源包。静态文件先从同一版本的资源包读取，缺失时查找已校验的本地缓存，
+最后只允许从下载镜像读取版本清单和按 SHA-256 命名的对象。镜像失败时停止请求。
+下文的上游直通说明适用于未启用该限制的开发模式。详见[固定版本与镜像说明](../../../docs/pinned-desktop.md)。
+
 ## Codex++ 受管运行
 
 受管模式使用原版 Claude Desktop，通过 `--proxy-server` 连接本地服务，不制作或改写

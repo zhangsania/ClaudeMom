@@ -153,11 +153,18 @@ pub async fn claude_local_status() -> CommandResult<Value> {
 
 #[tauri::command]
 pub async fn claude_local_action(app: tauri::AppHandle, action: String) -> CommandResult<Value> {
-    #[cfg(target_os = "windows")]
-    if action == "launch"
-        && let Err(error) = crate::desktop_update::prepare_launch(&|p| report_progress(&app, p)).await
-    {
-        return failed(&format!("{error:#}"), json!({}));
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+    if action == "launch" || action == "install" {
+        if let Err(error) = crate::desktop_update::prepare_installation(&|p| report_progress(&app, p)).await {
+            return failed(&format!("{error:#}"), json!({}));
+        }
+        if action == "install" {
+            let mut result = claude_local_status().await;
+            if result.status == "ok" {
+                result.message = "Desktop 和 Code 已安装并校验通过，可点击“启动 Claude”使用。".into();
+            }
+            return result;
+        }
     }
     match tauri::async_runtime::spawn_blocking(move || claude_local::perform(&action)).await {
         Ok(Ok(result)) => ok(&result.message, serde_json::to_value(result.status).unwrap_or_default()),

@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::download::{Package, Report};
 
 pub(crate) const DESKTOP_VERSION: &str = "19.39161.7";
-pub(crate) const DOWNLOAD_ORIGIN: &str = "https://download.yueziyue.uk/yclaude";
+pub(crate) const DOWNLOAD_ORIGIN: &str = "https://download.yueziyue.uk:8443/yclaude";
 
 pub(crate) fn package_for(version: &str, platform: &str) -> Option<&'static Value> {
     if !matches!(platform, "win32-x64" | "darwin-arm64") {
@@ -71,11 +71,11 @@ mod tests {
     fn download_links_are_fixed_to_the_supported_official_packages() {
         assert_eq!(
             download_url("win32-x64").unwrap().as_str(),
-            "https://download.yueziyue.uk/yclaude/desktop/19.39161.7/windows-x64.msix"
+            "https://download.yueziyue.uk:8443/yclaude/desktop/19.39161.7/windows-x64.msix"
         );
         assert_eq!(
             download_url("darwin-arm64").unwrap().as_str(),
-            "https://download.yueziyue.uk/yclaude/desktop/19.39161.7/macos-universal.zip"
+            "https://download.yueziyue.uk:8443/yclaude/desktop/19.39161.7/macos-universal.zip"
         );
         for platform in ["", "darwin-x64", "win32-arm64", "https://fixture.invalid/"] {
             assert!(download_url(platform).is_err());

@@ -5,7 +5,7 @@ $out = (New-Item -ItemType Directory -Force -Path $Output).FullName
 $compiler = "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
 $desktop = '19.39161.7'
 $code = '2.1.354'
-$base = 'https://download.yueziyue.uk/yclaude'
+$base = 'https://download.yueziyue.uk:8443/yclaude'
 $release = (Get-Content -Raw -LiteralPath "$repo/scripts/desktop-releases.json" | ConvertFrom-Json -AsHashtable)[$desktop]
 $win = $release['win32-x64']
 $mac = $release['darwin-arm64']
@@ -18,7 +18,7 @@ if ($win.code.version -ne $code -or $win.code.sdk -ne '0.3.354') { throw 'Releas
 $opts = @('/nologo','/codepage:65001','/optimize+','/platform:x64','/warnaserror+','/r:System.Net.Http.dll',
     '/r:System.Windows.Forms.dll','/r:System.Drawing.dll',"/resource:$out\packages.txt,packages",
     "/win32icon:$repo\apps\claude-mom\src-tauri\icons\icon.ico","$PSScriptRoot\Downloads.cs","$PSScriptRoot\Window.cs")
-$name = 'YClaude-Downloads_0.1.30_x64'
+$name = 'YClaude-Downloads_0.1.31_x64'
 $exe = Join-Path $out "$name.exe"
 & $compiler '/target:winexe' "/out:$exe" @opts
 if ($LASTEXITCODE) { throw 'Windows build failed' }

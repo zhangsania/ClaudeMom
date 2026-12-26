@@ -29,7 +29,8 @@ import { ConnectorError, connectorRecord, createConnectorService } from "./conne
 import { createConversationService } from "./conversation-service.mjs";
 import { isPatchedStartupAsset, startupAssets } from "./scripts/patch-dictation-start.mjs";
 import { createGatewayStreamParser, createStateStore, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isPrivateFile, mergePoolModels, modelList, modelSelectors, isLocalNetworkHost, modelWindow, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig } from "./runtime.mjs";
-import { createFrameAssets, createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
+import { assetContentType, createFrameAssets, createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
+import { createAssetMirror } from "./desktop-mirror.mjs";
 import { createArtifactService } from "./artifacts.mjs";
 import { createAttachmentApi } from "./attachments.mjs";
 import { createNativeTitles } from "./native-title.mjs";
@@ -105,6 +106,7 @@ const UPSTREAM = arg("upstream", "https://claude.ai");
 const CA_DIR = arg("ca", path.join(here, "ca"));
 const APP_STATE_DIR = process.env.CODEX_PLUS_STATE_DIR || path.join(os.homedir(), ".codex-session-delete");
 const CACHE_DIR = process.env.CLAUDE_LOCAL_CACHE_DIR || path.join(here, ".cache");
+const readMirror = RESTRICT_EGRESS ? createAssetMirror({ cacheDir: CACHE_DIR }) : null;
 // 完整功能模式的「PoC 数据路径」：CLAUDE_LOCAL_RECORDED_DIR 指向本机录制数据
 // （.cache/ + mock/ + i18n/，不进包）。命中时数据面与 PoC 回放完全一致；
 // 生命周期、网关鉴权、dictation 等仍按 managed 运行。
@@ -149,11 +151,14 @@ const dataManaged = runtime.managed && !POC_DIR;
 // 页面外壳用本机 Claude 自带的版本（ion-dist）：资源都在本地，不用每逢线上换版本就补拉上千个文件，
 // 首次启动也不依赖能连上 claude.ai。只在没有模板数据时这样用：本机这份是 Claude 第三方模式的界面，
 // 配上按 claude.ai 录制的模板数据对不上；要用它请选「本机版」界面（第三方模式启动）。
-const useOfficialShell = Boolean(officialShell) && dataManaged;
+// A recorded shell references a different CDN build. Restricted sessions must
+// use the shell and imports from the same Desktop package as the static files.
+const useOfficialShell = Boolean(officialShell) && (dataManaged || RESTRICT_EGRESS);
 // 模板自带的页面外壳（mock/shell.html）：与模板数据同一次录制、同一个前端版本。
 // 有它时主站的页面导航一律用它，不看缓存、不去线上抓：线上页面会换版本，
 // 配上按旧版本录制的模板就会界面错乱、Code 页卡在加载（新用户没有缓存时必然拿到线上版本）。
 const TEMPLATE_SHELL = (() => {
+  if (RESTRICT_EGRESS) return Buffer.from(officialShell);
   if (!POC_DIR) return null;
   try {
     const body = fs.readFileSync(path.join(POC_MOCK, "shell.html"));
@@ -1702,28 +1707,37 @@ function isHashedStaticAsset(req, url) {
     /\/[^/]+-[A-Za-z0-9_-]{8,}\.(?:m?js|css|wasm|woff2?|ttf|otf|png|jpe?g|webp|gif|svg|ico)$/.test(url.pathname);
 }
 
-function allowOfficialAsset(req, url) {
-  if (!["GET", "HEAD"].includes(req.method) || req.headers["transfer-encoding"] ||
-      Number(req.headers["content-length"] || 0) !== 0 || /%(?:00|25|2f|5c)/i.test(url.pathname)) return false;
-  const { hostname, pathname } = url;
-  if (hostname === "downloads.claude.ai") {
-    // Windows YClaude provisions the verified host CLI itself. Do not let Desktop
-    // switch targets by fetching a release pointer, manifest or another binary.
-    if (process.platform === "win32" && pathname.startsWith("/claude-code-releases/")) return false;
-    return /^\/(?:claude-(?:code|ssh)-releases|vms\/linux)\/[\w./-]+$/.test(pathname) ||
-      /^\/model-catalog\/v1\/catalog\.json(?:\.raw-sig\.json)?$/.test(pathname);
+function staticMember(url) {
+  let pathname = url.pathname;
+  if (url.hostname === "assets-proxy.anthropic.com" && pathname.startsWith("/claude-ai/v2/")) {
+    pathname = pathname.slice("/claude-ai/v2".length);
+  } else if (!MAIN_WEB_HOSTS.test(url.hostname)) {
+    return null;
   }
-  if (hostname === "assets.claude.ai") {
-    return /^\/Fonts\/[\w.-]+\.(?:woff2?|ttf|otf)$/.test(pathname);
+  if (!/^\/[\w./-]+$/.test(pathname) || pathname.split("/").some((s) => s === "." || s === "..")) return null;
+  if (pathname.startsWith("/i18n/")) {
+    return runtime.localization ? null : pathname.replace(/^\/i18n\/s\//, "/i18n/");
   }
-  const prefix = "/claude-ai/v2";
-  const asset = MAIN_WEB_HOSTS.test(hostname) ? pathname
-    : hostname === "assets-proxy.anthropic.com" && pathname.startsWith(`${prefix}/`)
-      ? pathname.slice(prefix.length) : null;
-  return asset !== null && (
-    /^\/(?:assets|audio|images|i18n)\/[\w./-]+\.(?:m?js|css|json|wasm|woff2?|ttf|otf|png|jpe?g|webp|avif|gif|svg|ico|mp3|wav|ogg)$/.test(asset) ||
-    /^\/(?:client-shell-v1\.html|frame-(?:connect|manage|shell)\.html|favicon(?:-(?:internal|staging))?\.ico|scc\.json|third-party-notices\.txt)$/.test(asset)
-  );
+  return /^\/(?:assets|audio|images|monaco-workers)\//.test(pathname) ||
+    /^\/(?:photo-tags-worker\.js|client-shell-v1\.html|frame-(?:connect|manage|shell)\.html|favicon(?:-internal|-staging)?\.ico|scc\.json|third-party-notices\.txt)$/.test(pathname)
+    ? pathname : null;
+}
+
+function sendAsset(req, res, url, member, body) {
+  const headers = {
+    "content-type": assetContentType(member),
+    "content-length": body.length,
+    "cache-control": member.endsWith(".html") ? "no-cache" : "public, max-age=31536000, immutable",
+    "x-content-type-options": "nosniff",
+  };
+  if (url.hostname === "assets-proxy.anthropic.com") headers["access-control-allow-origin"] = "*";
+  res.writeHead(200, headers);
+  res.end(req.method === "HEAD" ? undefined : body);
+}
+
+function assetUnavailable(res, status) {
+  res.writeHead(status, { "cache-control": "no-store", "content-length": 0 });
+  res.end();
 }
 
 function blockEgress(res) {
@@ -1758,7 +1772,7 @@ function streamedResponseHeaders(headers) {
 }
 
 function serveCachedStaticAsset(req, res, url) {
-  if (MODE === "passthrough" || !isHashedStaticAsset(req, url)) return false;
+  if (RESTRICT_EGRESS || MODE === "passthrough" || !isHashedStaticAsset(req, url)) return false;
   const cacheKey = `${url.host}${url.pathname}${url.search}`;
   const cp = cachePathFor(cacheKey);
   try {
@@ -1825,6 +1839,7 @@ function readDocShell(host) {
 // 文档导航的规范外壳兜底：优先回放缓存真壳；缺失时从上游抓一次 /epitaxy 写穿。
 // 绝不回放登出落地页桩体——那会让 SPA 永远卡在骨架屏。
 function serveDocShell(req, res, url) {
+  if (RESTRICT_EGRESS) return blockEgress(res);
   const host = url.host || "claude.ai";
   const shell = readDocShell(host);
   if (shell) {
@@ -1834,10 +1849,6 @@ function serveDocShell(req, res, url) {
       "cache-control": "no-store",
     });
     return res.end(shell);
-  }
-  if (RESTRICT_EGRESS && (!MAIN_WEB_HOSTS.test(url.hostname) ||
-      !(req.method === "GET" && ["/", "/login", "/new", "/epitaxy"].includes(url.pathname)))) {
-    return blockEgress(res);
   }
   const base = UPSTREAM_MAP[host] || `https://${host}`;
   const target = new URL("/epitaxy", base);
@@ -2035,6 +2046,7 @@ const tunnelAgent = UPSTREAM_PROXY ? new UpstreamTunnelAgent(UPSTREAM_POOL) : nu
 
 /** 发往上游网页的请求：https 走连接池，配置了出站代理时经代理隧道（本机地址一律直连）。 */
 function upstreamRequest(target, options, callback) {
+  if (RESTRICT_EGRESS) throw new Error("External web requests are disabled");
   if (target.protocol !== "https:") return http.request(options, callback);
   const viaProxy = tunnelAgent && !isLoopbackHost(target.hostname);
   return https.request({ ...options, agent: viaProxy ? tunnelAgent : directAgent }, callback);
@@ -2080,7 +2092,7 @@ function upstreamFailureHeaders(req) {
 }
 
 function proxyUpstream(req, res, url) {
-  if (RESTRICT_EGRESS && !allowOfficialAsset(req, url)) return blockEgress(res);
+  if (RESTRICT_EGRESS) return blockEgress(res);
   const cacheKey = `${url.host}${url.pathname}${url.search}`;
   const cp = cachePathFor(cacheKey);
   const metaPath = `${cp}.json`;
@@ -2097,9 +2109,6 @@ function proxyUpstream(req, res, url) {
   // 逐跳头只管 Claude 与本代理之间那一段；转给上游会让它每回一个请求就关连接，连接池复用不了。
   delete headers.connection;
   delete headers["keep-alive"];
-  if (RESTRICT_EGRESS) {
-    for (const name of ["authorization", "proxy-authorization", "x-api-key", "x-goog-api-key", "cookie"]) delete headers[name];
-  }
 
   const upstreamReq = upstreamRequest(
     target,
@@ -2664,66 +2673,30 @@ function handle(req, res, hostHeader) {
     return res.end(req.method === "HEAD" ? undefined : body);
   }
 
-  const officialResourcePath = (() => {
-    // 外壳用本机版本时，它引用的静态资源也从本机资源包出（见 useOfficialShell）。
-    if (!useOfficialShell || !["GET", "HEAD"].includes(req.method)) return null;
-    const mapI18nPath = (pathname) => {
-      const match = pathname.match(/^\/i18n\/(?:(s|dynamic)\/)?([a-zA-Z-]+)\.json$/);
-      if (!match) return pathname;
-      if (runtime.localization) return null;
-      return `/i18n/${match[1] === "dynamic" ? "dynamic/" : ""}${match[2]}.json`;
-    };
-    if (isMainClaudeHost && (
-      url.pathname.startsWith("/assets/") ||
-      url.pathname.startsWith("/audio/") ||
-      url.pathname.startsWith("/i18n/") && !runtime.localization ||
-      url.pathname.startsWith("/images/") ||
-      ["/client-shell-v1.html", "/favicon-internal.ico", "/favicon-staging.ico", "/favicon.ico",
-        "/frame-connect.html", "/frame-manage.html", "/frame-shell.html", "/scc.json",
-        "/third-party-notices.txt"].includes(url.pathname)
-    )) return mapI18nPath(url.pathname);
-    const cdnPrefix = "/claude-ai/v2/";
-    if (hostName === "assets-proxy.anthropic.com" && url.pathname.startsWith(cdnPrefix)) {
-      const pathname = `/${url.pathname.slice(cdnPrefix.length)}`;
-      if (
-        pathname.startsWith("/assets/") ||
-        pathname.startsWith("/audio/") ||
-        pathname.startsWith("/i18n/") && !runtime.localization ||
-        pathname.startsWith("/images/") ||
-        ["/client-shell-v1.html", "/favicon-internal.ico", "/favicon-staging.ico", "/favicon.ico",
-          "/frame-connect.html", "/frame-manage.html", "/frame-shell.html", "/scc.json",
-          "/third-party-notices.txt"].includes(pathname)
-      ) return mapI18nPath(pathname);
+  const member = useOfficialShell && ["GET", "HEAD"].includes(req.method) && staticMember(url);
+  if (member) {
+    if (RESTRICT_EGRESS && (req.headers["transfer-encoding"] || Number(req.headers["content-length"] || 0))) {
+      return blockEgress(res);
     }
-    return null;
-  })();
-  if (officialResourcePath) {
-    const resource = officialAssets.read(officialResourcePath);
-    if (!resource) {
-      if (hostName !== "assets-proxy.anthropic.com") {
-        res.writeHead(404, { "cache-control": "no-store" });
-        return res.end();
-      }
-    } else {
-      const headers = {
-        "content-type": resource.contentType,
-        "content-length": resource.body.length,
-        "cache-control": resource.isHtml ? "no-cache" : "public, max-age=31536000, immutable",
-        "x-content-type-options": "nosniff",
-      };
-      if (hostName === "assets-proxy.anthropic.com") headers["access-control-allow-origin"] = "*";
-      if (req.method === "HEAD") {
-        res.writeHead(200, headers);
-        return res.end();
-      }
-      res.writeHead(200, headers);
-      return res.end(resource.body);
+    const resource = officialAssets.read(member);
+    if (resource) return sendAsset(req, res, url, member, resource.body);
+    if (readMirror) {
+      return readMirror(member).then((body) => {
+        if (res.destroyed) return;
+        if (body) return sendAsset(req, res, url, member, body);
+        log("Static resource missing from the pinned mirror");
+        assetUnavailable(res, 404);
+      }, () => {
+        log("Static mirror unavailable or integrity check failed");
+        if (!res.destroyed) assetUnavailable(res, 502);
+      });
     }
+    if (hostName !== "assets-proxy.anthropic.com") return assetUnavailable(res, 404);
   }
 
   // 受管 profile 直接使用安装包内同一版本的官方SPA和静态资源，不依赖旧HTML录制缓存（见 useOfficialShell）。
   if (
-    useOfficialShell &&
+    useOfficialShell && dataManaged &&
     MODE === "mock" &&
     isMainClaudeHost &&
     req.method === "GET" &&
@@ -2975,7 +2948,7 @@ function handle(req, res, hostHeader) {
   }
 
   // mock 模式：静态资源优先走本地缓存，避免被上游按地区 302
-  if (MODE !== "passthrough" && !dataManaged && req.method === "GET") {
+  if (!RESTRICT_EGRESS && MODE !== "passthrough" && !dataManaged && req.method === "GET") {
     const key = `${host}${url.pathname}${url.search}`;
     const cp = cachePathFor(key);
     const docNav = isDocNav(req, url);

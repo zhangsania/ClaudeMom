@@ -5,7 +5,7 @@ const MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_HEADER_BYTES = 64 * 1024 * 1024;
 const MAX_RESOURCE_BYTES = 64 * 1024 * 1024;
 const MAX_UNPACKED_ENTRIES = 100_000;
-const PUBLIC_ROOTS = ["assets/", "audio/", "i18n/", "images/"];
+const PUBLIC_ROOTS = ["assets/", "audio/", "i18n/", "images/", "monaco-workers/"];
 const PUBLIC_FILES = new Set([
   "client-shell-v1.html",
   "favicon-internal.ico",
@@ -15,6 +15,7 @@ const PUBLIC_FILES = new Set([
   "frame-manage.html",
   "frame-shell.html",
   "index.html",
+  "photo-tags-worker.js",
   "robots.txt",
   "scc.json",
   "third-party-notices.txt",
@@ -31,6 +32,8 @@ const CONTENT_TYPES = new Map([
   [".m4a", "audio/mp4"],
   [".md", "text/markdown; charset=utf-8"],
   [".mjs", "text/javascript; charset=utf-8"],
+  [".mov", "video/quicktime"],
+  [".webm", "video/webm"],
   [".mp3", "audio/mpeg"],
   [".mp4", "video/mp4"],
   [".ogg", "audio/ogg"],
@@ -287,6 +290,10 @@ export function loadCoworkSystemPrompt(resourcesDir, overrideFile) {
   return "";
 }
 
+export function assetContentType(member) {
+  return CONTENT_TYPES.get(path.extname(member).toLowerCase()) ?? "application/octet-stream";
+}
+
 export function createOfficialAssets(resourcesDir) {
   if (!resourcesDir) return null;
   const archive = openArchive(resourcesDir);
@@ -311,7 +318,7 @@ export function createOfficialAssets(resourcesDir) {
       }
       return {
         body,
-        contentType: CONTENT_TYPES.get(path.extname(member).toLowerCase()) ?? "application/octet-stream",
+        contentType: assetContentType(member),
         isHtml: member.endsWith(".html"),
         member,
       };

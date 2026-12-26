@@ -62,12 +62,16 @@ pub trait Host: Send + Sync {
     /// Adds host-specific options to the Desktop process.
     fn configure_desktop_launch(&self, _command: &mut Command) {}
 
-    #[cfg(windows)]
+    #[cfg(target_os = "macos")]
+    fn managed_desktop_app(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
     fn verify_desktop_launch(&self, _source: &std::path::Path) -> Result<()> {
         Ok(())
     }
 
-    #[cfg(windows)]
     fn desktop_code_pin(&self) -> Option<(&'static str, &'static str)> {
         None
     }

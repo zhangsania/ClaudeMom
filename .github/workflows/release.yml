@@ -154,6 +154,14 @@ jobs:
           cp "$src" "$src.sig" dist/
           ls -l dist
 
+      - name: Package the Windows download utility
+        shell: pwsh
+        run: |
+          $version = $env:RELEASE_TAG.TrimStart('v')
+          $out = Join-Path $env:RUNNER_TEMP "yclaude-downloads"
+          ./tools/YClaudeDownloads/Build.ps1 -Output $out
+          Copy-Item -LiteralPath "$out/YClaude-Downloads_${version}_x64.zip" -Destination dist/
+
       - name: 上传到 Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

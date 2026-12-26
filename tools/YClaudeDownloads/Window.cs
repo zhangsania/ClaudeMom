@@ -28,7 +28,7 @@ namespace YClaudeDownloads
 
         internal Window()
         {
-            Text = "YClaude 下载工具 0.1.30";
+            Text = "YClaude 下载工具 0.1.31";
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             Font = new Font("Microsoft YaHei UI", 10F);
             AutoScaleDimensions = new SizeF(96, 96);
@@ -109,6 +109,7 @@ namespace YClaudeDownloads
             try
             {
                 using (var client = new HttpClient(new HttpClientHandler {
+                    ServerCertificateCustomValidationCallback = Package.VerifyMirror,
                     AllowAutoRedirect = false, UseCookies = false, UseDefaultCredentials = false,
                     AutomaticDecompression = DecompressionMethods.None
                 }))

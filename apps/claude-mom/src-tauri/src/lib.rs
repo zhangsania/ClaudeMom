@@ -5,6 +5,12 @@ mod desktop_packages;
 mod download;
 #[cfg(target_os = "windows")]
 mod desktop_update;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "desktop_macos.rs"]
+mod desktop_update;
+#[cfg(all(test, target_os = "windows"))]
+#[allow(dead_code)]
+mod desktop_macos;
 mod host;
 mod key_link;
 mod log;

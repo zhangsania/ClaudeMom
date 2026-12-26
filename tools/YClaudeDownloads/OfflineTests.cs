@@ -38,6 +38,11 @@ namespace YClaudeDownloads
             {
                 var files = Package.ReadAll();
                 Require(files.Length == 3);
+                Require(!Package.IsMirror(new Uri("https://download.yueziyue.uk/yclaude/test")));
+                Require(!Package.IsMirror(new Uri("https://fixture.invalid:8443/yclaude/test")));
+                Require(!Package.IsMirror(new Uri("https://download.yueziyue.uk:8443/yclaude/test?key=fixture")));
+                Require(!Package.IsMirror(new Uri("https://download.yueziyue.uk:8443/yclaude/../test")));
+                Require(!Package.VerifyMirror(null, null, null, System.Net.Security.SslPolicyErrors.None));
                 foreach (var package in files)
                 {
                     string source = Path.Combine(site, package.Address.AbsolutePath.TrimStart('/'));
@@ -55,7 +60,7 @@ namespace YClaudeDownloads
                     Console.WriteLine("PASS progress, retry, SHA-256, existing file: " + package.Name);
                     File.Delete(target);
                 }
-                var bad = new Package("test|sample.zip|https://download.yueziyue.uk/yclaude/test.zip|3|" + new string('0',64));
+                var bad = new Package("test|sample.zip|https://download.yueziyue.uk:8443/yclaude/test.zip|3|" + new string('0',64));
                 var path = Path.Combine(temp, bad.Name);
                 foreach (var code in new[] {HttpStatusCode.OK, HttpStatusCode.Redirect, HttpStatusCode.NotFound})
                 {

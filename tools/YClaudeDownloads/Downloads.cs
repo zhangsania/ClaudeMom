@@ -3,19 +3,45 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Security;
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
 
 [assembly: AssemblyTitle("YClaude Downloads")]
 [assembly: AssemblyProduct("YClaude Downloads")]
-[assembly: AssemblyVersion("0.1.30.0")]
+[assembly: AssemblyVersion("0.1.31.0")]
 
 namespace YClaudeDownloads
 {
     internal sealed class Package
     {
+        // Dedicated mirror leaf, SHA-256 over DER. Rotate with the mirror certificate.
+        private const string LeafSha256 = "FAE63B2674F15D1780D326628DD0873F5CA47D95D8DD83E812A2F979A41923FC";
+
+        internal static bool IsMirror(Uri uri)
+        {
+            return uri != null && uri.IsAbsoluteUri && uri.Scheme == "https" &&
+                uri.Host == "download.yueziyue.uk" && uri.Port == 8443 &&
+                uri.UserInfo == "" && uri.Query == "" && uri.Fragment == "" &&
+                uri.AbsolutePath.StartsWith("/yclaude/", StringComparison.Ordinal);
+        }
+
+        internal static bool VerifyMirror(HttpRequestMessage request, X509Certificate2 certificate,
+            X509Chain chain, SslPolicyErrors errors)
+        {
+            if (request == null || !IsMirror(request.RequestUri) || certificate == null ||
+                (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) != SslPolicyErrors.None)
+                return false;
+            var now = DateTime.UtcNow;
+            if (now < certificate.NotBefore.ToUniversalTime() || now > certificate.NotAfter.ToUniversalTime())
+                return false;
+            using (var sha = SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(certificate.RawData)).Replace("-", "") == LeafSha256;
+        }
+
         internal readonly string Title, Name, Digest;
         internal readonly Uri Address;
         internal readonly long Bytes;
@@ -28,8 +54,7 @@ namespace YClaudeDownloads
             Address = new Uri(fields[2], UriKind.Absolute);
             Bytes = long.Parse(fields[3], System.Globalization.CultureInfo.InvariantCulture);
             Digest = fields[4];
-            if (Address.Scheme != "https" || !Address.IsDefaultPort || Address.Host != "download.yueziyue.uk" ||
-                !Address.AbsolutePath.StartsWith("/yclaude/", StringComparison.Ordinal) ||
+            if (!IsMirror(Address) ||
                 Digest.Length != 64 || Bytes <= 0 || Name != Path.GetFileName(Name))
                 throw new InvalidDataException("Invalid embedded package.");
         }
