@@ -627,7 +627,7 @@ dependencies = [
 
 [[package]]
 name = "claude-local"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -653,12 +653,13 @@ dependencies = [
 
 [[package]]
 name = "claude-mom"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "claude-local",
  "directories",
+ "futures-util",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",

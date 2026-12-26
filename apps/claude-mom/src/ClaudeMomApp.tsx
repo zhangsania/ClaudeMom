@@ -17,25 +17,38 @@ type DesktopDownload = "win32-x64" | "darwin-arm64";
 type PackageProgress = {
   component: "Desktop" | "Code";
   version: string;
-  phase: "check" | "download" | "retry" | "install" | "ready";
+  phase: "check" | "download" | "retry" | "resume" | "verify" | "install" | "ready";
   attempt: number;
   bytes: number;
   total: number;
+  bytes_per_second?: number;
 };
 
+function transferSize(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / 1048576).toFixed(1)} MiB`;
+}
+
 function PackageStatus({ progress }: { progress: PackageProgress }) {
-  const { component, version, phase, attempt, bytes, total } = progress;
-  const percent = phase === "download" && total > 0 ? Math.floor(bytes * 100 / total) : undefined;
+  const { component, version, phase, attempt, bytes, total, bytes_per_second: speed = 0 } = progress;
+  const percent = (phase === "download" || phase === "resume") && total > 0
+    ? Math.floor(bytes * 1000 / total) / 10 : undefined;
   const label = {
     check: "正在校验", download: attempt > 1 ? `重新下载（第 ${attempt} 次）` : "正在下载",
+    resume: "正在补下载中断的分段", verify: "正在校验安装包",
     retry: "下载失败，准备重试", install: "正在安装并校验", ready: "安装就绪",
   }[phase];
-  const mib = (n: number) => (n / 1048576).toFixed(1);
   return (
     <div className="cm-package">
       <div>
         <span role="status">{label} · {component} {version}</span>
-        {percent !== undefined ? <span>{mib(bytes)} / {mib(total)} MiB · {percent}%</span> : null}
+        {percent !== undefined && (
+          <span>
+            {speed > 0 && bytes < total ? `${transferSize(speed)}/s · ` : ""}
+            {transferSize(bytes)} / {transferSize(total)} · {bytes > 0 && percent === 0 ? "<0.1" : percent}%
+          </span>
+        )}
       </div>
       <progress aria-label={`${component} ${label}`} max={100} value={percent} />
     </div>
@@ -228,6 +241,7 @@ export function ClaudeMomApp() {
     try {
       if (label === "launch" || label === "install" || label === "download") {
         setNotice(null);
+        setProgress({ component: "Desktop", version: desktopVersion, phase: "check", attempt: 0, bytes: 0, total: 0 });
         unlisten = await listen<PackageProgress>("yclaude-package-progress", ({ payload }) => {
           if (!finished) setProgress(payload);
         });
