@@ -74,6 +74,36 @@ pub(crate) async fn prepare_installation(report: Report<'_>) -> Result<()> {
 
 type Installation = (PathBuf, String);
 
+const NATIVE_BINDING: &str =
+    "resources/app.asar.unpacked/node_modules/@ant/claude-native/claude-native-binding.node";
+
+// The two discovery hashes identify the release. A partial extraction can still match both.
+// Check every packaged member's size, plus the UI and native binding digests once per preparation.
+fn runtime_complete(exe: &Path, verify_contents: bool) -> bool {
+    let Some(root) = exe.parent() else { return false };
+    let Some(package) = desktop_packages::package_for(DESKTOP_VERSION, "win32-x64") else { return false };
+    let Some(files) = package["installedFiles"].as_object() else { return false };
+    if !files.contains_key(NATIVE_BINDING) || !files.contains_key("resources/ion-dist.asar") {
+        return false;
+    }
+    for (name, size) in files {
+        let Ok(meta) = fs::symlink_metadata(root.join(name)) else { return false };
+        if !meta.is_file() || meta.file_attributes() & REPARSE_POINT != 0 || Some(meta.len()) != size.as_u64() {
+            return false;
+        }
+    }
+    if verify_contents {
+        for (name, key) in [("resources/ion-dist.asar", "ionDistSha256"), (NATIVE_BINDING, "nativeBindingSha256")] {
+            let Ok(mut file) = fs::File::open(root.join(name)) else { return false };
+            let mut hash = Sha256::new();
+            if io::copy(&mut file, &mut hash).is_err() || package[key] != format!("{:x}", hash.finalize()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 async fn prepare_packages(
     report: Report<'_>,
     package: crate::download::Package,
@@ -90,7 +120,9 @@ async fn prepare_packages(
         !initial.as_ref().is_some_and(|(source, version)| {
             *source == exe && same_release(version, release.pin.version)
         }) ||
-            !tauri::async_runtime::spawn_blocking(move || release.pin.matches(&exe)).await?
+            !tauri::async_runtime::spawn_blocking(move || {
+                runtime_complete(&exe, true) && release.pin.matches(&exe)
+            }).await?
     };
     let archive = if needs_repair {
         Some(package.download(tempfile::tempfile()?, report).await?)
@@ -115,7 +147,7 @@ async fn prepare_packages(
         let current = detect()?;
         ensure!(current.as_ref().is_some_and(|(path, version)| {
             path == &dest.join("Claude.exe") && same_release(version, release.pin.version)
-                && release.pin.matches(path)
+                && runtime_complete(path, needs_repair) && release.pin.matches(path)
         }), "Desktop 路径、版本或文件与锁定版本 {} 不符，已停止启动", release.pin.version);
         Ok(())
     };
@@ -172,7 +204,8 @@ pub(crate) fn verify_launch(source: &Path) -> Result<()> {
     let managed = claude_local::desktop::windows_pinned_install_dir(&local, pin.version);
     ensure!(source == managed.join("Claude.exe") || standalone_install_dir(&local, source)?.is_some(),
         "实际启动路径与固定版不符");
-    ensure!(pin.matches(source), "Desktop 文件与固定版本 {} 不符，请重新启动以修复", pin.version);
+    ensure!(runtime_complete(source, false) && pin.matches(source),
+        "Desktop 文件缺失或与固定版本 {} 不符，请重新启动以修复", pin.version);
     desktop_code::verify_installed()
 }
 
@@ -212,7 +245,11 @@ fn overwrite_installation(reader: impl io::Read + io::Seek, destination: &Path, 
         }
         ensure!(!entry.is_symlink(), "官方安装包包含不支持的链接");
         let enclosed = entry.enclosed_name().context("官方安装包含有无效路径")?;
-        let relative = enclosed.strip_prefix("app")?;
+        // The pinned MSIX uses %40 in ZIP entries for the literal @ in AppxBlockMap.xml.
+        // Keep encoded separators and dot segments untouched.
+        let member = enclosed.strip_prefix("app")?.to_str().context("无效的安装包文件名")?;
+        let decoded = member.replace("%40", "@");
+        let relative = Path::new(&decoded);
         ensure!(
             !relative.as_os_str().is_empty()
                 && relative.components().all(|part| matches!(part, Component::Normal(name)
@@ -489,6 +526,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn download_resets_partial_data_and_rejects_permanent_errors() {
+        use std::time::{Duration, Instant};
+
+        let payload = b"12345678";
+        let checksum = Box::leak(sha256(payload).into_boxed_str());
+        let valid = "200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n1234\r\n4\r\n5678\r\n0\r\n\r\n";
+        for (name, responses, success) in [
+            ("interrupted", vec!["200 OK\r\nContent-Length: 8\r\n\r\n1234", valid], true),
+            ("retry", vec!["503 Unavailable\r\nContent-Length: 0\r\n\r\n", valid], true),
+            ("wrong size", vec!["200 OK\r\nContent-Length: 4\r\n\r\n1234"; 3], false),
+            ("too large", vec!["200 OK\r\n\r\n123456789"; 3], false),
+            ("not found", vec!["404 Not Found\r\nContent-Length: 0\r\n\r\n"], false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = Url::parse(&format!("http://{}/package", listener.local_addr().unwrap())).unwrap();
+            let attempts = responses.len();
+            let worker = std::thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(20);
+                for response in responses {
+                    let mut socket = loop {
+                        match listener.accept() {
+                            Ok((socket, _)) => break socket,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(e) => panic!("{name} fixture: {e}"),
+                        }
+                    };
+                    socket.set_nonblocking(false).unwrap();
+                    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    assert!(socket.read(&mut [0; 4096]).unwrap() > 0);
+                    write!(socket, "HTTP/1.1 {response}").unwrap();
+                }
+            });
+            let events = Mutex::new(Vec::new());
+            let descriptor = Package {
+                component: "Code", version: "2.1.354", url, bytes: payload.len() as u64, sha256: checksum,
+            };
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(b"stale partial content").unwrap();
+            let result = descriptor.download(file, &|p| events.lock().unwrap().push(p)).await;
+            worker.join().unwrap();
+            let events = events.into_inner().unwrap();
+            assert_eq!(result.is_ok(), success, "{name}");
+            assert_eq!(events.iter().filter(|p| p.phase == "retry").count(), attempts - 1, "{name}");
+            assert_eq!(events.iter().filter(|p| p.bytes == p.total).count(), usize::from(success), "{name}");
+            for n in 1..=attempts {
+                let bytes: Vec<_> = events.iter().filter(|p| p.phase == "download" && p.attempt as usize == n)
+                    .map(|p| p.bytes).collect();
+                assert_eq!(bytes.first(), Some(&0), "{name}");
+                assert!(bytes.windows(2).all(|w| w[0] < w[1]), "{name}");
+            }
+            if let Ok(mut file) = result {
+                let mut actual = Vec::new();
+                file.read_to_end(&mut actual).unwrap();
+                assert_eq!(actual, payload, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_desktop_cannot_pass_launch_verification() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in [
+            ("app/Claude.exe", EXE),
+            ("app/resources/app.asar", ASAR),
+            ("app/resources/TrayIconTemplate%402x.png", b"icon".as_slice()),
+            ("app/resources/app.asar.unpacked/node_modules/%40ant/claude-native/claude-native-binding.node", b"native".as_slice()),
+        ] {
+            writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        let (exe_hash, asar_hash) = (sha256(EXE), sha256(ASAR));
+        let pin = fixture_pin(&exe_hash, &asar_hash);
+        overwrite_installation(writer.finish().unwrap(), temp.path(), pin).unwrap();
+        let exe = temp.path().join("Claude.exe");
+        assert!(pin.matches(&exe));
+        assert!(temp.path().join(NATIVE_BINDING).is_file());
+        assert!(temp.path().join("resources/TrayIconTemplate@2x.png").is_file());
+        assert!(!runtime_complete(&exe, false));
+    }
+
+    #[tokio::test]
     #[ignore = "requires isolated, empty APPDATA and LOCALAPPDATA plus both offline archives"]
     async fn first_launch_installs_both_packages_then_reuses_them() {
         let root = PathBuf::from(std::env::var_os("YCLAUDE_TEST_ROOT").unwrap());
@@ -514,6 +636,7 @@ mod tests {
             for (path, variable) in [
                 ("/yclaude/desktop/19.39161.7/windows-x64.msix", "CLAUDEMOM_OFFLINE_PACKAGE"),
                 ("/yclaude/code/2.1.354/windows-x64.exe.zst", "CLAUDEMOM_OFFLINE_CODE"),
+                ("/yclaude/desktop/19.39161.7/windows-x64.msix", "CLAUDEMOM_OFFLINE_PACKAGE"),
             ] {
                 let (mut stream, _) = server.accept().unwrap();
                 let mut line = String::new();
@@ -532,14 +655,24 @@ mod tests {
             Ok(exe.is_file().then(|| (exe, DESKTOP_VERSION.into())))
         };
         assert!(detect().unwrap().is_none());
-        for first in [true, false] {
+        for (install_desktop, install_code) in [(true, true), (false, false), (true, false)] {
+            if install_desktop && !install_code {
+                // Reproduce the 0.1.31 ZIP spelling in this test's private installation.
+                let (exe, _) = detect().unwrap().unwrap();
+                let dir = exe.parent().unwrap();
+                let native = dir.join(NATIVE_BINDING);
+                let legacy = dir.join(NATIVE_BINDING.replace('@', "%40"));
+                fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+                fs::rename(&native, &legacy).unwrap();
+                assert!(verify_launch(&exe).is_err());
+            }
             let events = Mutex::new(Vec::new());
             let (desktop, code) = packages();
             prepare_packages(&|p| events.lock().unwrap().push(p), desktop, code, detect).await.unwrap();
             let events = events.into_inner().unwrap();
-            for component in ["Desktop", "Code"] {
-                assert_eq!(events.iter().any(|p| p.component == component && p.phase == "install"), first);
-                assert_eq!(events.iter().any(|p| p.component == component && p.phase == "download" && p.bytes == p.total), first);
+            for (component, expected) in [("Desktop", install_desktop), ("Code", install_code)] {
+                assert_eq!(events.iter().any(|p| p.component == component && p.phase == "install"), expected);
+                assert_eq!(events.iter().any(|p| p.component == component && p.phase == "download" && p.bytes == p.total), expected);
             }
             assert_eq!(events.last().unwrap().phase, "ready");
             verify_launch(&detect().unwrap().unwrap().0).unwrap();
@@ -562,5 +695,8 @@ mod tests {
         archive.rewind().unwrap();
         overwrite_installation(archive, root, release.pin).unwrap();
         assert!(release.pin.matches(&root.join("Claude.exe")));
+        assert!(runtime_complete(&root.join("Claude.exe"), true));
+        fs::remove_file(root.join("icudtl.dat")).unwrap();
+        assert!(!runtime_complete(&root.join("Claude.exe"), false));
     }
 }

@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.1.32 - 2026-12-26
+
+- 修复 Windows x64 安装 Desktop 19.39161.7 后可能找不到原生模块和托盘图标的问题。
+- 如果已使用 0.1.31 安装，请退出 Claude 后点击“安装 Desktop 和 Code”或“启动 Claude”。YClaude 会检查所需文件，自动修复缺失的 Desktop 资源，并复用校验通过的 Code 2.1.354。
+- 下载时显示当前组件的大小和百分比，安装与校验时显示滚动进度条。修复需要重新下载 Desktop，请确保能访问 `download.yueziyue.uk:8443`。
+
 ## 0.1.31 - 2026-12-25
 
 - Windows x64 和 Apple Silicon Mac 的侧栏提供“安装 Desktop 和 Code”。无需先配置分组，安装完成后不会自动启动 Claude。

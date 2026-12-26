@@ -1,6 +1,6 @@
 # Claude Desktop pin and message forwarding
 
-YClaude 0.1.31 pins Claude Desktop **19.39161.7**, Code **2.1.354** and
+YClaude 0.1.32 pins Claude Desktop **19.39161.7**, Code **2.1.354** and
 Agent SDK **0.3.354**. The Windows x64 MSIX and macOS Universal ZIP contain
 the same engine manifest commit, `953b9dcc1f3e9f855ae1ace54305cac95e733823`.
 The supported Mac target is Apple Silicon. The sidebar shows both pinned
@@ -50,11 +50,22 @@ local proxy certificate are ready. Verified installs are reused.
 On Windows x64, if Desktop is absent,
 YClaude installs it in `%LOCALAPPDATA%\Programs\ClaudeMom\Desktop-19.39161.7`
 and prepares Code in the current user's Desktop data directory before launch.
-YClaude checks the version, executable and `resources/app.asar` hashes and verifies the
-compressed and decoded Code package. An eligible older standalone installation
+YClaude checks the Desktop version, the file inventory and the SHA-256 digests
+of the executable, `resources/app.asar`, `resources/ion-dist.asar` and the
+unpacked native binding. It also verifies the compressed and decoded Code package.
+An eligible older standalone installation
 is updated in place, replacing the executable last. An interrupted installation
 may require a retry. Store, newer or unrecognized installations are left in
 place and a separate managed copy is used. Verification failure stops launch.
+
+For a Windows pin, derive `installedFiles` from the `app\` entries in the
+verified MSIX's `AppxBlockMap.xml`. Strip the prefix, use forward slashes and
+record each uncompressed size. Use the block map's literal names. In 19.39161.7
+the ZIP directory stores `@ant` as `%40ant`, while Electron looks for
+`app.asar.unpacked/node_modules/@ant/claude-native/claude-native-binding.node`
+under `resources`. Two tray icons have the same escaping. Verify the two
+additional file digests against the archive before updating the pin. The
+installer repairs missing canonical paths without removing unrecognized files.
 
 On Apple Silicon, YClaude stages Desktop under
 `~/Applications/YClaude/Desktop-19.39161.7/Claude.app` and Code under

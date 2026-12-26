@@ -12,7 +12,7 @@ using System.Threading.Tasks;
 
 [assembly: AssemblyTitle("YClaude Downloads")]
 [assembly: AssemblyProduct("YClaude Downloads")]
-[assembly: AssemblyVersion("0.1.31.0")]
+[assembly: AssemblyVersion("0.1.32.0")]
 
 namespace YClaudeDownloads
 {
