@@ -1,6 +1,6 @@
-YClaude 下载工具 0.1.34 · Windows x64
+YClaude 下载工具 0.1.35 · Windows x64
 
-解压后打开 YClaude-Downloads_0.1.34_x64.exe。需要 Windows 和 .NET Framework 4.8。
+解压后打开 YClaude-Downloads_0.1.35_x64.exe。需要 Windows 和 .NET Framework 4.8。
 选择 Desktop 19.39161.7 或 Code 2.1.354，点击“下载文件”，选择一个尚未使用的文件名。
 程序从 https://download.yueziyue.uk:8443/yclaude/ 获取所选文件，显示已下载大小、平均速度和进度。
 下载工具内置了专用证书指纹，无需在系统中安装证书。如果此端口不可用或证书不匹配，下载将停止，不会改连官方站点。

@@ -1224,29 +1224,10 @@ fn version(source: &Path) -> String {
     .unwrap_or_default()
 }
 
-/// Windows 版本号走 PowerShell 读 ProductVersion（冷启动慢），
-/// 按 （路径， 修改时间） 缓存，避免每 3 秒一次的状态轮询反复起 PowerShell。
+/// Read the current PE metadata even when a replacement kept the previous timestamp.
 #[cfg(target_os = "windows")]
 fn version(source: &Path) -> String {
-    static CACHE: OnceLock<Mutex<(PathBuf, Option<std::time::SystemTime>, String)>> =
-        OnceLock::new();
-    let modified = fs::metadata(source).and_then(|meta| meta.modified()).ok();
-    let cache = CACHE.get_or_init(|| Mutex::new((PathBuf::new(), None, String::new())));
-    let mut slot = cache.lock().unwrap_or_else(|error| error.into_inner());
-    if slot.0 == source && slot.1 == modified {
-        return slot.2.clone();
-    }
-    let resolved = crate::desktop::app_version(
-        source,
-        "",
-        Instant::now() + Duration::from_secs(12),
-    )
-    .unwrap_or_default();
-    // 读失败（超时等）不缓存空值，下次轮询再试。
-    if !resolved.is_empty() {
-        *slot = (source.to_path_buf(), modified, resolved.clone());
-    }
-    resolved
+    crate::desktop::app_version(source, "", Instant::now() + PROBE_TIMEOUT).unwrap_or_default()
 }
 
 #[cfg(any(windows, target_os = "macos"))]

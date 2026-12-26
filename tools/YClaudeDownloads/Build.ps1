@@ -18,7 +18,7 @@ if ($win.code.version -ne $code -or $win.code.sdk -ne '0.3.354') { throw 'Releas
 $opts = @('/nologo','/codepage:65001','/optimize+','/platform:x64','/warnaserror+','/r:System.Net.Http.dll',
     '/r:System.Windows.Forms.dll','/r:System.Drawing.dll',"/resource:$out\packages.txt,packages",
     "/win32icon:$repo\apps\claude-mom\src-tauri\icons\icon.ico","$PSScriptRoot\Downloads.cs","$PSScriptRoot\Window.cs")
-$name = 'YClaude-Downloads_0.1.34_x64'
+$name = 'YClaude-Downloads_0.1.35_x64'
 $exe = Join-Path $out "$name.exe"
 & $compiler '/target:winexe' "/out:$exe" @opts
 if ($LASTEXITCODE) { throw 'Windows build failed' }

@@ -79,29 +79,39 @@ const NATIVE_BINDING: &str =
 
 // The two discovery hashes identify the release. A partial extraction can still match both.
 // Check every packaged member's size, plus the UI and native binding digests once per preparation.
-fn runtime_complete(exe: &Path, verify_contents: bool) -> bool {
-    let Some(root) = exe.parent() else { return false };
-    let Some(package) = desktop_packages::package_for(DESKTOP_VERSION, "win32-x64") else { return false };
-    let Some(files) = package["installedFiles"].as_object() else { return false };
-    if !files.contains_key(NATIVE_BINDING) || !files.contains_key("resources/ion-dist.asar") {
-        return false;
-    }
+fn verify_runtime(exe: &Path, verify_contents: bool) -> Result<()> {
+    let root = exe.parent().context("无法定位 Desktop 安装目录")?;
+    let package = desktop_packages::package_for(DESKTOP_VERSION, "win32-x64").context("缺少 Desktop 版本清单")?;
+    let files = package["installedFiles"].as_object().context("缺少 Desktop 文件清单")?;
+    ensure!(files.contains_key(NATIVE_BINDING) && files.contains_key("resources/ion-dist.asar"),
+        "Desktop 文件清单不完整");
     for (name, size) in files {
-        let Ok(meta) = fs::symlink_metadata(root.join(name)) else { return false };
-        if !meta.is_file() || meta.file_attributes() & REPARSE_POINT != 0 || Some(meta.len()) != size.as_u64() {
-            return false;
-        }
+        let meta = fs::symlink_metadata(root.join(name))
+            .with_context(|| format!("Desktop 文件缺失或不可读：{name}"))?;
+        ensure!(meta.is_file() && meta.file_attributes() & REPARSE_POINT == 0,
+            "Desktop 文件类型异常：{name}");
+        ensure!(Some(meta.len()) == size.as_u64(), "Desktop 文件大小不符：{name}");
     }
     if verify_contents {
         for (name, key) in [("resources/ion-dist.asar", "ionDistSha256"), (NATIVE_BINDING, "nativeBindingSha256")] {
-            let Ok(mut file) = fs::File::open(root.join(name)) else { return false };
+            let mut file = fs::File::open(root.join(name)).with_context(|| format!("无法打开 Desktop 文件：{name}"))?;
             let mut hash = Sha256::new();
-            if io::copy(&mut file, &mut hash).is_err() || package[key] != format!("{:x}", hash.finalize()) {
-                return false;
-            }
+            io::copy(&mut file, &mut hash).with_context(|| format!("无法读取 Desktop 文件：{name}"))?;
+            ensure!(package[key] == format!("{:x}", hash.finalize()), "Desktop 文件 SHA-256 不符：{name}");
         }
     }
-    true
+    Ok(())
+}
+
+fn verify_installation(current: Option<&Installation>, dest: &Path, pin: WindowsDesktopPin<'_>,
+                       verify_contents: bool) -> Result<()> {
+    let (path, version) = current.context("安装后未找到 Desktop，请检查 Claude.exe 是否被移除")?;
+    ensure!(path == &dest.join("Claude.exe"), "检测到的 Desktop 路径与本次安装目录不一致");
+    ensure!(!version.trim().is_empty(), "无法读取 Claude.exe 的产品版本，请检查文件访问权限");
+    ensure!(same_release(version, pin.version), "Desktop 版本为 {version}，需要 {}", pin.version);
+    verify_runtime(path, verify_contents)?;
+    ensure!(pin.matches(path), "Desktop 的 Claude.exe 或 resources/app.asar 未通过 SHA-256 校验");
+    Ok(())
 }
 
 async fn prepare_packages(
@@ -121,7 +131,7 @@ async fn prepare_packages(
             *source == exe && same_release(version, release.pin.version)
         }) ||
             !tauri::async_runtime::spawn_blocking(move || {
-                runtime_complete(&exe, true) && release.pin.matches(&exe)
+                verify_runtime(&exe, true).is_ok() && release.pin.matches(&exe)
             }).await?
     };
     let archive = if needs_repair {
@@ -143,16 +153,8 @@ async fn prepare_packages(
         }).await??;
     }
     package.stage(report, "check");
-    let verify_desktop = move || -> Result<()> {
-        let current = detect()?;
-        ensure!(current.as_ref().is_some_and(|(path, version)| {
-            path == &dest.join("Claude.exe") && same_release(version, release.pin.version)
-                && runtime_complete(path, needs_repair) && release.pin.matches(path)
-        }), "Desktop 路径、版本或文件与锁定版本 {} 不符，已停止启动", release.pin.version);
-        Ok(())
-    };
     tauri::async_runtime::spawn_blocking(move || {
-        verify_desktop()?;
+        verify_installation(detect()?.as_ref(), &dest, release.pin, needs_repair)?;
         if let Some(prepared) = code {
             prepared.install()?;
         }
@@ -204,8 +206,8 @@ pub(crate) fn verify_launch(source: &Path) -> Result<()> {
     let managed = claude_local::desktop::windows_pinned_install_dir(&local, pin.version);
     ensure!(source == managed.join("Claude.exe") || standalone_install_dir(&local, source)?.is_some(),
         "实际启动路径与固定版不符");
-    ensure!(runtime_complete(source, false) && pin.matches(source),
-        "Desktop 文件缺失或与固定版本 {} 不符，请重新启动以修复", pin.version);
+    verify_runtime(source, false)?;
+    ensure!(pin.matches(source), "Desktop 的 Claude.exe 或 resources/app.asar 未通过 SHA-256 校验");
     desktop_code::verify_installed()
 }
 
@@ -341,6 +343,39 @@ mod tests {
 
     fn fixture_pin<'a>(exe: &'a str, asar: &'a str) -> WindowsDesktopPin<'a> {
         WindowsDesktopPin { version: DESKTOP_VERSION, exe_sha256: exe, asar_sha256: asar }
+    }
+
+    fn read_version(exe: &Path) -> Result<String> {
+        use claude_local::desktop::{PROBE_TIMEOUT, app_version};
+        app_version(exe, "", std::time::Instant::now() + PROBE_TIMEOUT)
+    }
+
+    #[test]
+    fn installation_errors_identify_the_failed_check() {
+        let dest = Path::new("fixture");
+        let exe = dest.join("Claude.exe");
+        let pin = fixture_pin("exe", "asar");
+        for (current, reason) in [
+            (None, "未找到"),
+            (Some((PathBuf::from("other/Claude.exe"), DESKTOP_VERSION.into())), "路径"),
+            (Some((exe.clone(), String::new())), "无法读取"),
+            (Some((exe, "19.39161.8".into())), "19.39161.8"),
+        ] {
+            let e = verify_installation(current.as_ref(), dest, pin, true).unwrap_err();
+            assert!(e.to_string().contains(reason), "{e}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly selected, unpacked standalone Windows installation"]
+    fn verify_standalone_files_read_only() {
+        let local = PathBuf::from(std::env::var_os("YCLAUDE_STANDALONE_ROOT").unwrap());
+        let exe = local.join("Programs/Claude/Claude.exe");
+        let dest = standalone_install_dir(&local, &exe).unwrap().unwrap();
+        let version = read_version(&exe).unwrap();
+        assert_eq!(version, DESKTOP_VERSION);
+        let pin = pinned_release().unwrap().pin;
+        verify_installation(Some(&(exe, version)), &dest, pin, true).unwrap();
     }
 
     fn fixture_package() -> Vec<u8> {
@@ -607,7 +642,7 @@ mod tests {
         assert!(pin.matches(&exe));
         assert!(temp.path().join(NATIVE_BINDING).is_file());
         assert!(temp.path().join("resources/TrayIconTemplate@2x.png").is_file());
-        assert!(!runtime_complete(&exe, false));
+        assert!(verify_runtime(&exe, false).is_err());
     }
 
     #[tokio::test]
@@ -652,7 +687,9 @@ mod tests {
         let detect = || -> Result<Option<Installation>> {
             let exe = claude_local::desktop::windows_pinned_install_dir(&local_root()?, DESKTOP_VERSION)
                 .join("Claude.exe");
-            Ok(exe.is_file().then(|| (exe, DESKTOP_VERSION.into())))
+            if !exe.is_file() { return Ok(None); }
+            let version = read_version(&exe)?;
+            Ok(Some((exe, version)))
         };
         assert!(detect().unwrap().is_none());
         for (install_desktop, install_code) in [(true, true), (false, false), (true, false)] {
@@ -690,13 +727,19 @@ mod tests {
         io::copy(&mut archive, &mut hash).unwrap();
         assert_eq!(format!("{:x}", hash.finalize()), release.sha256);
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
+        let target = temp.path().join("Win 用户 [测试] & O'Neil/Programs/Claude");
+        fs::create_dir_all(&target).unwrap();
+        let root = target.as_path();
         fs::write(root.join("Claude.exe"), b"previous exe").unwrap();
         archive.rewind().unwrap();
         overwrite_installation(archive, root, release.pin).unwrap();
         assert!(release.pin.matches(&root.join("Claude.exe")));
-        assert!(runtime_complete(&root.join("Claude.exe"), true));
+        let exe = root.join("Claude.exe");
+        let current = (exe.clone(), read_version(&exe).unwrap());
+        assert_eq!(current.1, DESKTOP_VERSION);
+        verify_installation(Some(&current), root, release.pin, true).unwrap();
         fs::remove_file(root.join("icudtl.dat")).unwrap();
-        assert!(!runtime_complete(&root.join("Claude.exe"), false));
+        let error = verify_runtime(&root.join("Claude.exe"), false).unwrap_err();
+        assert!(error.to_string().contains("icudtl.dat"));
     }
 }

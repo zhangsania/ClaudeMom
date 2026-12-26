@@ -1,6 +1,6 @@
 # Claude Desktop pin and message forwarding
 
-YClaude 0.1.34 pins Claude Desktop **19.39161.7**, Code **2.1.354** and
+YClaude 0.1.35 pins Claude Desktop **19.39161.7**, Code **2.1.354** and
 Agent SDK **0.3.354**. The Windows x64 MSIX and macOS Universal ZIP contain
 the same engine manifest commit, `953b9dcc1f3e9f855ae1ace54305cac95e733823`.
 The supported Mac target is Apple Silicon. The sidebar shows both pinned

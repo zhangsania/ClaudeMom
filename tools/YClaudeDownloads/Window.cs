@@ -28,7 +28,7 @@ namespace YClaudeDownloads
 
         internal Window()
         {
-            Text = "YClaude 下载工具 0.1.34";
+            Text = "YClaude 下载工具 0.1.35";
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             Font = new Font("Microsoft YaHei UI", 10F);
             AutoScaleDimensions = new SizeF(96, 96);

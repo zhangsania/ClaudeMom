@@ -302,11 +302,41 @@ pub fn app_version(app: &Path, key: &str, deadline: Instant) -> Result<String> {
 #[cfg(target_os = "windows")]
 pub fn app_version(app: &Path, _key: &str, deadline: Instant) -> Result<String> {
     if !app.is_file() { return Ok(String::new()); }
-    let escaped = app.to_string_lossy().replace('\'', "''");
-    let output = probe_output(Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command"])
-        .arg(format!("(Get-Item -LiteralPath '{escaped}').VersionInfo.ProductVersion")), deadline)?;
-    Ok(if output.status.success() { String::from_utf8_lossy(&output.stdout).trim().to_string() } else { String::new() })
+    ensure!(Instant::now() < deadline, "读取 Desktop 版本超时");
+    windows_product_version(app)
+}
+
+#[cfg(windows)]
+fn windows_product_version(app: &Path) -> Result<String> {
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FFI_SIGNATURE, VS_FIXEDFILEINFO, VerQueryValueW,
+    };
+    use windows::core::{HSTRING, w};
+
+    // The fixed PE resource is locale independent. Do not start a shell or execute the binary.
+    let path = HSTRING::from(app);
+    let size = unsafe { GetFileVersionInfoSizeW(&path, None) };
+    ensure!(size > 0 && size <= 16 * 1024 * 1024, "Desktop 版本资源缺失或大小异常");
+    let mut data = vec![0u32; (size as usize).div_ceil(4)];
+    let mut block = std::ptr::null_mut();
+    let mut len = 0;
+    // SAFETY: data holds at least size bytes and stays live until the resource is copied.
+    unsafe {
+        GetFileVersionInfoW(&path, 0, size, data.as_mut_ptr().cast())?;
+        VerQueryValueW(data.as_ptr().cast(), w!("\\"), &mut block, &mut len).ok()?;
+    }
+    let width = size_of::<VS_FIXEDFILEINFO>();
+    let offset = block.addr().checked_sub(data.as_ptr().addr()).context("无效的版本资源地址")?;
+    ensure!(len as usize >= width && offset.checked_add(width).is_some_and(|n| n <= size as usize),
+        "Desktop 版本资源不完整");
+    // SAFETY: the entire structure is within the initialized buffer, even for an unaligned block.
+    let info = unsafe { block.cast::<VS_FIXEDFILEINFO>().read_unaligned() };
+    ensure!(info.dwSignature == VS_FFI_SIGNATURE as u32, "Desktop 版本资源签名无效");
+    let (hi, lo) = (info.dwProductVersionMS, info.dwProductVersionLS);
+    ensure!(hi != 0 || lo != 0, "Desktop 产品版本为空");
+    let version = format!("{}.{}.{}", hi >> 16, hi & 0xffff, lo >> 16);
+    let revision = lo & 0xffff;
+    Ok(if revision == 0 { version } else { format!("{version}.{revision}") })
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -315,6 +345,16 @@ pub fn app_version(_app: &Path, _key: &str, _deadline: Instant) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn product_version_rejects_missing_or_invalid_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("测试 & O'Neil.exe");
+        assert!(app_version(&path, "", Instant::now() + PROBE_TIMEOUT).unwrap().is_empty());
+        fs::write(&path, b"MZ broken executable").unwrap();
+        assert!(app_version(&path, "", Instant::now() + PROBE_TIMEOUT).is_err());
+    }
 
     #[test]
     fn windows_desktop_prefers_standalone_and_requires_a_verified_managed_copy() {
