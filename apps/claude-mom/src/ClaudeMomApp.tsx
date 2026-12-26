@@ -1,12 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { ask } from "@tauri-apps/plugin-dialog";
-import { Check, Download, Eye, EyeOff, Loader2, Play, RefreshCw, ShieldCheck, Square, Trash2, X } from "lucide-react";
+import { Box, Check, ChevronRight, CircleAlert, Download, Eye, EyeOff, Folder, FolderOpen, KeyRound, Laptop, Link2, Loader2, Monitor, Play, Plus, RefreshCw, ShieldCheck, SlidersHorizontal, Square, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { GATEWAY_URL, SOURCE_LABELS, WINDOW_PRESETS, claudeState, formatWindow, isOk, modelLabel, normalizeModels, profileProblem, setupSteps, type ClaudeStatus, type CommandResult, type UpstreamBook, type UpstreamModel, type UpstreamProfile } from "./model";
 import { checkForUpdate, currentVersion, installUpdate, type UpdateState } from "./updates";
 import desktopReleases from "../../../scripts/desktop-releases.json";
 
+const appIcon = new URL("../src-tauri/icons/128x128.png", import.meta.url).href;
 const desktopVersion = "19.39161.7";
 const codeVersion = desktopReleases[desktopVersion]["win32-x64"].code.version;
 
@@ -333,7 +334,10 @@ export function ClaudeMomApp() {
     });
 
   const state = claudeState(status, busy === "launch" || busy === "stop" ? busy : null);
-  const steps = setupSteps(status, active);
+  // The empty state already explains how to import the first group.
+  const setup = setupSteps(status, active);
+  const steps = setup.filter((step) => step.id !== "upstream" || draft !== null);
+  const showWarning = status?.warning && !setup.length;
   const canLaunch = Boolean(status?.supported && status.nodeAvailable && (status.caTrusted || status.config.threePMode) && active && !profileProblem(active));
   const showStop = Boolean(status?.running || status?.localProcess);
 
@@ -341,9 +345,14 @@ export function ClaudeMomApp() {
     <div className="cm-shell">
       <aside className="cm-side">
         <div className="cm-side-head" data-tauri-drag-region>
-          <span className="cm-brand">YClaude</span>
+          <span className="cm-brand"><img alt="" src={appIcon} />YClaude</span>
         </div>
-        <div className="cm-side-label">分组</div>
+        <div className="cm-side-label">
+          <span>我的分组</span>
+          <button aria-label="导入分组" className="cm-icon" disabled={busy !== null} onClick={() => keyFileInput.current?.click()} title="打开网页导出的 YClaude Key 文件" type="button">
+            {busy === "import" ? <Loader2 className="cm-spin" /> : <Plus />}
+          </button>
+        </div>
         <nav className="cm-list" aria-label="分组">
           {book.profiles.map((profile) => (
             <button
@@ -365,7 +374,9 @@ export function ClaudeMomApp() {
               title="双击设为当前，右键打开菜单"
               type="button"
             >
-              <span className="cm-radio" data-on={profile.id === book.activeId || undefined} />
+              <span className="cm-group-icon" data-on={profile.id === book.activeId || undefined}>
+                {profile.id === book.activeId ? <Check aria-label="使用中" /> : <Folder aria-hidden="true" />}
+              </span>
               <span className="cm-item-text">
                 <span className="cm-item-name">{profile.name}</span>
                 <span className="cm-item-sub">{profile.model ? modelLabel(profile, profile.model) : "未选模型"}</span>
@@ -373,7 +384,7 @@ export function ClaudeMomApp() {
               {profile.source !== "manual" && profile.source !== "ccswitch" ? <span className="cm-tag">{SOURCE_LABELS[profile.source] ?? profile.source}</span> : null}
             </button>
           ))}
-          {!book.profiles.length && !draft ? <p className="cm-empty">暂无分组</p> : null}
+          {!book.profiles.length && !draft ? <p className="cm-empty"><Folder aria-hidden="true" />暂无分组</p> : null}
         </nav>
         {groupMenu ? (
           <div aria-label={groupMenu.profile.name} className="cm-menu cm-group-menu" role="menu"
@@ -405,13 +416,15 @@ export function ClaudeMomApp() {
             )}
           </div>
           <div className="cm-desktop-downloads" role="group" aria-label={`Claude Desktop ${desktopVersion} 下载`}>
-            <span className="cm-desktop-download-title">Claude Desktop {desktopVersion}</span>
-            <span className="cm-desktop-download-title">Claude Code {codeVersion}</span>
+            <div className="cm-download-title">
+              <strong>Claude Desktop {desktopVersion}</strong>
+              <span>Claude Code {codeVersion}</span>
+            </div>
             <button className="cm-link" disabled={busy !== null || update.phase === "downloading"} onClick={() => void openDesktopDownload("win32-x64")} title="下载 Windows x64 官方安装包（.msix）" type="button">
-              <Download aria-hidden="true" />Windows x64
+              <Monitor aria-hidden="true" />Windows x64<Download aria-hidden="true" />
             </button>
             <button className="cm-link" disabled={busy !== null || update.phase === "downloading"} onClick={() => void openDesktopDownload("darwin-arm64")} title="下载 Mac Apple Silicon 官方独立包（.zip）" type="button">
-              <Download aria-hidden="true" />Mac Apple Silicon
+              <Laptop aria-hidden="true" />Mac Apple Silicon<Download aria-hidden="true" />
             </button>
           </div>
         </footer>
@@ -423,7 +436,7 @@ export function ClaudeMomApp() {
           <div className="cm-toolbar-text" data-tauri-drag-region>
             <strong>{state.text}</strong>
             <span>
-              {!status?.supported && status ? "需要先安装官方 Claude Desktop" : active ? `${active.name} · ${active.model ? modelLabel(active, active.model) : "未选模型"}` : "暂无分组"}
+              {!status?.supported && status ? "需要先安装官方 Claude Desktop" : active ? `${active.name} · ${active.model ? modelLabel(active, active.model) : "未选模型"}` : "Claude Desktop"}
             </span>
           </div>
           <div className="cm-toolbar-actions">
@@ -438,9 +451,6 @@ export function ClaudeMomApp() {
                 if (file) void importKey(file);
               }}
             />
-            <button aria-label="打开 Key 文件" className="cm-icon" disabled={busy !== null} onClick={() => keyFileInput.current?.click()} title="打开网页导出的 YClaude Key 文件" type="button">
-              {busy === "import" ? <Loader2 className="cm-spin" /> : <Download />}
-            </button>
             <button aria-label="重新检测" className="cm-icon" disabled={busy !== null} onClick={() => void run("detect", refreshStatus)} title="重新检测" type="button">
               <RefreshCw className={busy === "detect" ? "cm-spin" : undefined} />
             </button>
@@ -448,16 +458,17 @@ export function ClaudeMomApp() {
               <button className="cm-btn" disabled={busy !== null} onClick={() => void claudeAction("stop")} type="button"><Square />停止</button>
             ) : null}
             <button className="cm-btn cm-btn-primary" disabled={busy !== null || update.phase === "downloading" || !canLaunch || Boolean(status?.claudeRunning)} onClick={() => void claudeAction("launch")} title={status?.claudeRunning ? "先完全退出 Claude 再启动" : undefined} type="button">
-              {busy === "launch" ? <Loader2 className="cm-spin" /> : <Play />}启动 Claude
+              {busy === "launch" ? <Loader2 className="cm-spin" /> : <Play fill="currentColor" />}启动 Claude
             </button>
           </div>
         </header>
 
         {progress ? <PackageStatus progress={progress} /> : null}
-        {steps.length || status?.needsRestart || status?.warning ? (
+        {steps.length || status?.needsRestart || showWarning ? (
           <div className="cm-banners">
             {steps.map((step) => (
               <div className="cm-banner" key={step.id}>
+                <CircleAlert aria-hidden="true" />
                 <span>{step.text}</span>
                 {step.id === "trust" ? (
                   <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => void claudeAction("trust")} type="button"><ShieldCheck />信任证书</button>
@@ -465,7 +476,7 @@ export function ClaudeMomApp() {
               </div>
             ))}
             {status?.needsRestart ? <div className="cm-banner" data-tone="info"><span>设置变了：完全退出 Claude 后重新启动生效。</span></div> : null}
-            {status?.warning && !steps.length ? <div className="cm-banner"><span>{status.warning}</span></div> : null}
+            {showWarning ? <div className="cm-banner"><CircleAlert aria-hidden="true" /><span>{status.warning}</span></div> : null}
           </div>
         ) : null}
 
@@ -489,7 +500,12 @@ export function ClaudeMomApp() {
             />
           ) : (
             <div className="cm-placeholder">
-              <button className="cm-btn" disabled={busy !== null} onClick={() => keyFileInput.current?.click()} type="button"><Download />打开 Key 文件</button>
+              <div className="cm-key-art" aria-hidden="true"><span><KeyRound /></span></div>
+              <h1>导入第一个分组</h1>
+              <p>选择从网页导出的 YClaude Key 文件（.json）</p>
+              <button className="cm-btn cm-btn-primary" disabled={busy !== null} onClick={() => keyFileInput.current?.click()} type="button">
+                {busy === "import" ? <Loader2 className="cm-spin" /> : <FolderOpen />}打开 Key 文件
+              </button>
             </div>
           )}
         </section>
@@ -498,10 +514,10 @@ export function ClaudeMomApp() {
           <ErrorNotice key={notice.text} text={notice.text} dismiss={() => setNotice(null)} />
         ) : null}
         <footer className="cm-status">
-          <span>{status?.port ? `本地服务 · 端口 ${status.port}` : "本地服务未运行"}</span>
+          <span className="cm-service"><span className="cm-dot" data-tone={status?.port ? "ok" : "off"} />{status?.port ? `本地服务 · 端口 ${status.port}` : "本地服务未运行"}</span>
           {notice?.tone === "ok" ? (
             <span className="cm-notice" role="status">
-              {notice.text}
+              <span className="cm-ellipsis">{notice.text}</span>
               <button aria-label="关闭提示" onClick={() => setNotice(null)} type="button"><X /></button>
             </span>
           ) : null}
@@ -555,7 +571,7 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
       </div>
 
       <section className="cm-card">
-        <div className="cm-card-label">连接</div>
+        <div className="cm-card-label"><Link2 aria-hidden="true" />连接</div>
         {editConnection ? (
           <div className="cm-form">
             <Field label="Base URL">
@@ -576,7 +592,7 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
       </section>
 
       <section className="cm-card">
-        <div className="cm-card-label">模型</div>
+        <div className="cm-card-label"><Box aria-hidden="true" />模型</div>
         <div className="cm-card-line">
           {options.length ? (
             <select aria-label="默认模型" className="cm-grow" onChange={(event) => set({ model: event.currentTarget.value })} value={draft.model}>
@@ -594,7 +610,7 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
       </section>
 
       <details className="cm-more">
-        <summary>高级</summary>
+        <summary><SlidersHorizontal aria-hidden="true" />高级设置<ChevronRight className="cm-chevron" aria-hidden="true" /></summary>
         <div className="cm-form">
           <Field hint="标题生成等小任务用，留空同默认模型" label="快速模型">
             <select onChange={(event) => set({ smallModel: event.currentTarget.value })} value={draft.smallModel}>
